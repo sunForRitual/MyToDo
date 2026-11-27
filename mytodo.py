@@ -311,6 +311,7 @@ def make_scroll(parent, bg=BG, height=None):
         outer.pack(fill='x', expand=False)
     else:
         outer.pack(fill='both', expand=True)
+    vsb.pack(side='right', fill='y')
     cv.pack(side='left', fill='both', expand=True)
     return cv, content, vsb
 
@@ -1050,6 +1051,7 @@ class TodoEditor(tk.Toplevel):
         tk.Label(form, text='图片（点击缩略图放大，点 ✕ 删除）', bg=BG, fg=SUB,
                  font=(FONT, 10)).grid(row=row, column=0, sticky='w', padx=18, pady=(4, 4))
         row += 1
+        self.img_frame_row = row
         self.thumbs_frame = tk.Frame(form, bg=BG)
         self.thumbs_frame.grid(row=row, column=0, sticky='ew', padx=18, pady=(0, 4))
         row += 1
@@ -1072,6 +1074,7 @@ class TodoEditor(tk.Toplevel):
         RoundedButton(self.af, '关联文件夹', self.add_folder_attachment, width=100, height=32, radius=8,
                       bg=CARD, fg=INK, hover=SOFT).pack(side='left')
         row += 1
+        self.att_frame_row = row
         self.attach_frame = tk.Frame(form, bg=BG)
         self.attach_frame.grid(row=row, column=0, sticky='ew', padx=18, pady=(0, 8))
         row += 1
@@ -1282,11 +1285,27 @@ class TodoEditor(tk.Toplevel):
             else:
                 messagebox.showwarning('文件夹不存在', f'找不到文件夹：\n{path}', parent=self)
 
+    def _sync_img_visibility(self):
+        # 空列表时移除缩略图行占位，下方元素实时上浮；有图再放回该行
+        if self.images:
+            self.thumbs_frame.grid(row=self.img_frame_row, column=0, sticky='ew',
+                                   padx=18, pady=(0, 4))
+        else:
+            self.thumbs_frame.grid_forget()
+
+    def _sync_attach_visibility(self):
+        if self.attachments:
+            self.attach_frame.grid(row=self.att_frame_row, column=0, sticky='ew',
+                                   padx=18, pady=(0, 8))
+        else:
+            self.attach_frame.grid_forget()
+
     def refresh_attachments(self):
         for w in self.attach_frame.winfo_children():
             w.destroy()
         for idx, item in enumerate(self.attachments):
             self._render_attach_row(idx, item)
+        self._sync_attach_visibility()
 
     def _render_attach_row(self, idx, item):
         path = item['path']
@@ -1388,6 +1407,7 @@ class TodoEditor(tk.Toplevel):
                 lbl.pack(padx=6, pady=6)
             RoundedButton(cell, '✕', lambda n=name: self.remove_image(n), width=28, height=22,
                           radius=6, bg=SOFT, fg=WARN, font=(FONT, 9)).pack(side='bottom', pady=(0, 4))
+        self._sync_img_visibility()
 
     def remove_image(self, name):
         # 仅从当前待办移除引用；物理文件在保存时由孤儿回收统一清理，
@@ -1506,21 +1526,30 @@ class SettingsDialog(tk.Toplevel):
         tk.Label(inner, text='设置', bg=BG, fg=INK,
                  font=(FONT_TITLE, 18, 'bold')).pack(anchor='w')
 
-        # ---- 优先级管理（列表限高，超出滚轮滚动；添加按钮在容器外）----
+        # ---- 优先级管理 ----
         tk.Label(inner, text='优先级', bg=BG, fg=SUB,
                  font=(FONT, 10)).pack(anchor='w', pady=(16, 4))
-        self.prio_cv, self.prio_list, _ = make_scroll(inner, height=166)
-        RoundedButton(inner, '＋ 添加优先级', lambda: self._open_item('prio'),
-                      width=130, height=30, radius=8, bg=CARD, fg=ACCENT,
-                      font=(FONT, 10)).pack(anchor='w', pady=(6, 0))
+        prio_block = tk.Frame(inner, bg=BG)
+        prio_block.pack(fill='x')
+        prio_plain = tk.Frame(prio_block, bg=BG)
+        prio_add = RoundedButton(prio_block, '＋ 添加优先级', lambda: self._open_item('prio'),
+                                  width=130, height=30, radius=8, bg=CARD, fg=ACCENT,
+                                  font=(FONT, 10))
 
         # ---- 标签管理 ----
         tk.Label(inner, text='标签', bg=BG, fg=SUB,
                  font=(FONT, 10)).pack(anchor='w', pady=(18, 4))
-        self.tag_cv, self.tag_list, _ = make_scroll(inner, height=166)
-        RoundedButton(inner, '＋ 添加标签', lambda: self._open_item('tag'),
-                      width=130, height=30, radius=8, bg=CARD, fg=ACCENT,
-                      font=(FONT, 10)).pack(anchor='w', pady=(6, 0))
+        tag_block = tk.Frame(inner, bg=BG)
+        tag_block.pack(fill='x')
+        tag_plain = tk.Frame(tag_block, bg=BG)
+        tag_add = RoundedButton(tag_block, '＋ 添加标签', lambda: self._open_item('tag'),
+                                width=130, height=30, radius=8, bg=CARD, fg=ACCENT,
+                                font=(FONT, 10))
+
+        self._sec = {
+            'prio': {'block': prio_block, 'plain': prio_plain, 'add': prio_add, 'scroll': None},
+            'tag':  {'block': tag_block,  'plain': tag_plain,  'add': tag_add,  'scroll': None},
+        }
 
         # ---- 数据存放位置 ----
         tk.Label(inner, text='数据存放位置', bg=BG, fg=SUB,
@@ -1551,8 +1580,47 @@ class SettingsDialog(tk.Toplevel):
         return self.app.data['priorities'] if kind == 'prio' else self.app.data['tags']
 
     def _refresh_managers(self):
-        self._render_rows(self.prio_list, 'prio')
-        self._render_rows(self.tag_list, 'tag')
+        self._render_section('prio')
+        self._render_section('tag')
+
+    def _render_section(self, kind):
+        sec = self._sec[kind]
+        block, plain, add_btn = sec['block'], sec['plain'], sec['add']
+        n = len(self._items(kind))
+
+        # 复位布局与旧内容
+        plain.pack_forget()
+        add_btn.pack_forget()
+        for w in plain.winfo_children():
+            w.destroy()
+        if sec['scroll']:
+            cv, content, vsb = sec['scroll']
+            cv.master.pack_forget()
+            for w in content.winfo_children():
+                w.destroy()
+
+        if n > 4:
+            # 超过 4 个：限高滚动容器，添加按钮放在容器外下方
+            plain.pack_forget()
+            if not sec['scroll']:
+                cv, content, vsb = make_scroll(block, height=166)
+                sec['scroll'] = (cv, content, vsb)
+            cv, content, vsb = sec['scroll']
+            cv.master.pack(fill='x')
+            self._render_rows(content, kind)
+            add_btn.pack(anchor='w', pady=(6, 0))
+        else:
+            # 0~4 个：普通列表，添加按钮接在最后一个元素后方；空列表即在标题下方
+            scroll_master = sec['scroll'][0].master if sec['scroll'] else None
+            if scroll_master:
+                scroll_master.pack_forget()
+            self._render_rows(plain, kind)
+            if n > 0:
+                plain.pack(fill='x')
+            else:
+                # 空列表移除列表容器占位，下方元素实时上浮，避免残留旧高度
+                plain.pack_forget()
+            add_btn.pack(anchor='w', pady=(6, 0))
 
     def _render_rows(self, container, kind):
         for w in container.winfo_children():
