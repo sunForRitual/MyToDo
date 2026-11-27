@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import uuid
+import copy
 import shutil
 import calendar
 import ctypes
@@ -15,7 +16,7 @@ import zipfile
 from datetime import datetime, timedelta
 
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, colorchooser
 
 try:
     from PIL import Image, ImageTk, ImageDraw, ImageGrab
@@ -145,11 +146,40 @@ SOFT     = '#F5F5F7'   # 次级按钮底
 WARN     = '#FF3B30'   # 苹果红
 CHK_LINE = '#D2D2D7'
 
-PRIORITY = {
-    'high':   ('高', '#FF3B30'),
-    'normal': ('普通', '#0071E3'),
-    'low':    ('低', '#8E8E93'),
-}
+DEFAULT_PRIORITIES = [
+    {'id': 'high',   'label': '高',   'color': '#FF3B30'},
+    {'id': 'normal', 'label': '普通', 'color': '#0071E3'},
+    {'id': 'low',    'label': '低',   'color': '#8E8E93'},
+]
+
+def normalize_color(s):
+    """校验并归一化为 #RRGGBB，非法返回 None。"""
+    if s is None:
+        return None
+    s = str(s).strip()
+    if not s:
+        return None
+    if not s.startswith('#'):
+        s = '#' + s
+    if len(s) == 7 and all(ch in '0123456789abcdefABCDEF' for ch in s[1:]):
+        return s.upper()
+    return None
+
+def prio_by_id(priorities, pid):
+    for p in priorities:
+        if p.get('id') == pid:
+            return p
+    # 回退到“普通”，再回退到第一条
+    for p in priorities:
+        if p.get('id') == 'normal':
+            return p
+    return priorities[0] if priorities else {'id': 'normal', 'label': '普通', 'color': ACCENT}
+
+def tag_by_id(tags, tid):
+    for t in tags:
+        if t.get('id') == tid:
+            return t
+    return None
 
 # ---- 加载随包携带的设计字体 ----
 def _load_bundle_fonts():
@@ -227,6 +257,64 @@ def _round_gradient(w, h, radius, top, bottom, outline=None):
                             outline=_hex_rgb(outline) + (255,), width=1)
     return base
 
+# ---------------------------------------------------------------- 按需滚动容器
+# 全局滚动容器注册表：widget -> {cv, content, vsb}。Tk 的 bind 不会被子控件继承，
+# 因此滚轮统一由全局处理器按鼠标所在控件的父链，找到最内层可滚容器来路由。
+_SCROLL_REG = {}
+
+
+def _global_wheel(e):
+    chain = []
+    cur = e.widget
+    while cur is not None:
+        rec = _SCROLL_REG.get(cur)
+        if rec:
+            chain.append(rec)
+        cur = cur.master
+    for rec in chain:  # 由最内层向外层优先
+        if rec['vsb'].winfo_manager():
+            rec['cv'].yview_scroll(int(-e.delta / 120), 'units')
+            return 'break'
+
+
+def make_scroll(parent, bg=BG, height=None):
+    """构建 Canvas + 滚动条；仅当内容超出可视高度时才显示滚动条并响应滚轮。
+    height 给定则容器固定该高度（用于限高列表，超出后滚动）；否则随父容器伸展。
+    返回 (canvas, content_frame, scrollbar)。"""
+    outer = tk.Frame(parent, bg=bg)
+    cv = tk.Canvas(outer, bg=bg, highlightthickness=0)
+    vsb = ttk.Scrollbar(outer, orient='vertical', command=cv.yview,
+                        style='Light.Vertical.TScrollbar')
+    content = tk.Frame(cv, bg=bg)
+    win = cv.create_window((0, 0), window=content, anchor='nw')
+
+    def _sync(*_):
+        cv.update_idletasks()
+        cv.configure(scrollregion=cv.bbox('all'))
+        reg = cv.bbox('all')
+        if reg and reg[3] - reg[1] > cv.winfo_height() + 2:
+            vsb.pack(side='right', fill='y')
+            cv.configure(yscrollcommand=vsb.set)
+        else:
+            vsb.pack_forget()
+            cv.configure(yscrollcommand='')
+
+    rec = {'cv': cv, 'content': content, 'vsb': vsb}
+    _SCROLL_REG[cv] = rec
+    _SCROLL_REG[content] = rec
+
+    content.bind('<Configure>', _sync)
+    cv.bind('<Configure>', lambda e: cv.itemconfig(win, width=e.width), add='+')
+    if height:
+        outer.configure(height=height)
+        outer.pack_propagate(False)
+        outer.pack(fill='x', expand=False)
+    else:
+        outer.pack(fill='both', expand=True)
+    cv.pack(side='left', fill='both', expand=True)
+    return cv, content, vsb
+
+
 # ---------------------------------------------------------------- 圆角渐变按钮（按压效果）
 class RoundedButton(tk.Canvas):
     GRADS = {
@@ -248,6 +336,7 @@ class RoundedButton(tk.Canvas):
         self._pressed = False
         self._hover_active = False
         self._transparent = transparent
+        self._solid = False
         self._fg = fg
         self._radius = radius
         self._bw, self._bh = width, height
@@ -299,9 +388,19 @@ class RoundedButton(tk.Canvas):
 
     def _draw(self, *_a):
         self.delete('all')
+        dy = 1 if self._pressed else 0
+        if self._solid:
+            if (self._hover_active or self._pressed) and self._hover:
+                fill = self._hover
+            else:
+                fill = self._normal
+            draw_rrect(self, 1, 1 + dy, self._bw - 2, self._bh - 2, self._radius,
+                       fill=fill, outline=None, width=1)
+            self.create_text(self._bw / 2, self._bh / 2 + dy, text=self._text,
+                             fill=self._fg, font=self._font)
+            return
         state = 'press' if self._pressed else ('hover' if self._hover_active else 'normal')
         kind = self._kind()
-        dy = 1 if self._pressed else 0
         if kind not in ('clear', 'plain'):
             top, bottom = self.GRADS[kind][state]
             outline = None if kind in ('blue', 'red', 'dim') else LINE
@@ -457,7 +556,8 @@ def fmt_short(dt):
 
 # ---------------------------------------------------------------- 持久化
 def default_data():
-    return {'todos': [], 'sort': {'field': 'due', 'desc': False}, 'filter': 'all'}
+    return {'todos': [], 'sort': {'field': 'due', 'desc': False}, 'filter': 'all',
+            'priorities': copy.deepcopy(DEFAULT_PRIORITIES), 'tags': []}
 
 def _backup_corrupt_data():
     """数据文件损坏时先备份原文件，再重置，避免无声丢数据。"""
@@ -474,6 +574,8 @@ def load_data():
             with open(DATA_FILE, 'r', encoding='utf-8') as f:
                 d = json.load(f)
             if isinstance(d, dict) and isinstance(d.get('todos'), list):
+                d.setdefault('priorities', copy.deepcopy(DEFAULT_PRIORITIES))
+                d.setdefault('tags', [])
                 return d
         except Exception:
             _backup_corrupt_data()
@@ -790,8 +892,10 @@ class TodoEditor(tk.Toplevel):
         self.todo = todo
         self.is_new = is_new
         self.images = list(todo.get('images', []))
+        self.tags = list(todo.get('tags', []) or [])
         self._thumbs = []
         self._prio_btns = {}
+        self._tag_btns = {}
         self._added_new = set()   # 本次会话新写入目录的图片（取消时回滚）
         self._saved = False
 
@@ -833,20 +937,9 @@ class TodoEditor(tk.Toplevel):
         # ---- 可滚动表单区 ----
         outer = tk.Frame(self, bg=BG)
         outer.pack(side='top', fill='both', expand=True)
-        self.scroll_cv = tk.Canvas(outer, bg=BG, highlightthickness=0)
+        self.scroll_cv, form, _vsb = make_scroll(outer)
         self._form_bg_img = None
-        vsb = ttk.Scrollbar(outer, orient='vertical', command=self.scroll_cv.yview,
-                            style='Light.Vertical.TScrollbar')
-        self.scroll_cv.configure(yscrollcommand=vsb.set)
-        vsb.pack(side='right', fill='y')
-        self.scroll_cv.pack(side='left', fill='both', expand=True)
-        form = tk.Frame(self.scroll_cv, bg=BG)
-        self.form_win = self.scroll_cv.create_window((0, 0), window=form, anchor='nw')
-        form.bind('<Configure>', lambda e: self.scroll_cv.configure(scrollregion=self.scroll_cv.bbox('all')))
-        self.scroll_cv.bind('<Configure>', self._paint_form_bg)
-        self.scroll_cv.bind('<Configure>', lambda e: self.scroll_cv.itemconfig(self.form_win, width=e.width))
-        self.scroll_cv.bind('<Enter>', lambda e: self.scroll_cv.bind_all('<MouseWheel>', self._scroll_wheel))
-        self.scroll_cv.bind('<Leave>', lambda e: self.scroll_cv.unbind_all('<MouseWheel>'))
+        self.scroll_cv.bind('<Configure>', self._paint_form_bg, add='+')
 
         row = 0
         # 标题
@@ -895,7 +988,8 @@ class TodoEditor(tk.Toplevel):
         self.prio_var = tk.StringVar(value=todo.get('priority', 'normal'))
         pf = tk.Frame(form, bg=BG)
         pf.grid(row=row, column=0, sticky='w', padx=18, pady=(0, 8))
-        for key, (label, _c) in PRIORITY.items():
+        for p in self.app.data.get('priorities', DEFAULT_PRIORITIES):
+            key, label = p['id'], p['label']
             b = RoundedButton(pf, label, lambda k=key: self._set_prio(k),
                               width=86, height=34, radius=8, bg=CARD, fg=SUB)
             b.pack(side='left', padx=(0, 10))
@@ -903,16 +997,53 @@ class TodoEditor(tk.Toplevel):
         self._set_prio(self.prio_var.get())
         row += 1
 
+        # 标签（多选）：标题与添加入口同一行，下方行只放已选胶囊
+        tag_head = tk.Frame(form, bg=BG)
+        tag_head.grid(row=row, column=0, sticky='w', padx=18, pady=(4, 4))
+        tk.Label(tag_head, text='标签', bg=BG, fg=SUB, font=(FONT, 10)).pack(side='left')
+        self.add_tag_btn = RoundedButton(tag_head, '＋ 添加标签', self._open_tag_menu,
+                                          width=104, height=28, radius=15, bg=CARD, fg=ACCENT)
+        self.add_tag_btn.pack(side='left', padx=(10, 0))
+        row += 1
+        self.tag_frame = tk.Frame(form, bg=BG)
+        self.tag_frame.grid(row=row, column=0, sticky='w', padx=18, pady=(0, 8))
+        self._refresh_tag_btns()
+        row += 1
+
         # 备注
         tk.Label(form, text='备注', bg=BG, fg=SUB, font=(FONT, 10)).grid(
             row=row, column=0, sticky='w', padx=18, pady=(4, 4))
         row += 1
-        note_wrap = tk.Canvas(form, bg=CARD, highlightthickness=1, highlightbackground=LINE, height=96)
+        note_wrap = tk.Frame(form, bg=CARD, highlightthickness=1, highlightbackground=LINE, height=96)
         note_wrap.grid(row=row, column=0, padx=18, sticky='ew', pady=(0, 8))
-        self.note = tk.Text(note_wrap, height=4, font=(FONT, 11), relief='flat', bd=0,
+        self.note = tk.Text(note_wrap, height=4, width=36, font=(FONT, 11), relief='flat', bd=0,
                             bg=CARD, fg=INK, wrap='word', highlightthickness=0)
-        self.note.pack(fill='both', expand=True, padx=8, pady=8)
+        self.note.pack(side='left', fill='both', expand=True, padx=(8, 0), pady=8)
+        self.note_vsb = ttk.Scrollbar(note_wrap, orient='vertical', command=self.note.yview,
+                                      style='Light.Vertical.TScrollbar')
         self.note.insert('1.0', todo.get('note', ''))
+
+        def _note_sync(*_):
+            self.note.update_idletasks()
+            disp = self.note.count('1.0', 'end-1c', 'displaylines')
+            disp = disp[0] if disp else 0
+            if disp > 4:
+                self.note_vsb.pack(side='right', fill='y')
+                self.note.configure(yscrollcommand=self.note_vsb.set)
+            else:
+                self.note_vsb.pack_forget()
+                self.note.configure(yscrollcommand='')
+        self._note_sync = _note_sync
+        self.note.bind('<KeyRelease>', self._note_sync)
+        self.note.bind('<Configure>', self._note_sync)
+
+        def _note_wheel(e):
+            if self.note_vsb.winfo_manager():
+                self.note.yview_scroll(int(-e.delta / 120), 'units')
+                return 'break'
+        self.note.bind('<MouseWheel>', _note_wheel)
+        self._note_sync()
+        self.after(120, self._note_sync)
         row += 1
 
         # 图片
@@ -997,25 +1128,67 @@ class TodoEditor(tk.Toplevel):
         c.create_image(0, 0, image=self._form_bg_img, anchor='nw', tags='bg')
         c.tag_lower('bg')
 
-    def _scroll_wheel(self, e):
-        self.scroll_cv.yview_scroll(int(-e.delta / 120), 'units')
-
     def _set_prio(self, key):
         self.prio_var.set(key)
-        sel_bg = {'high': WARN, 'normal': ACCENT, 'low': '#8E8E93'}
+        prios = self.app.data.get('priorities', DEFAULT_PRIORITIES)
+        sel = prio_by_id(prios, key)
+        sel_bg = sel.get('color', ACCENT)
         for k, b in self._prio_btns.items():
             if k == key:
-                b._normal = sel_bg[k]
-                b._hover = sel_bg[k]
+                b._solid = True
+                b._normal = sel_bg
+                b._hover = sel_bg
                 b._fg = 'white'
                 b._font = (FONT, 10, 'bold')
-                b._draw(sel_bg[k])
+                b._draw(sel_bg)
             else:
+                b._solid = False
                 b._normal = CARD
                 b._hover = SOFT
                 b._fg = SUB
                 b._font = (FONT, 10, 'normal')
                 b._draw(CARD)
+
+    def _refresh_tag_btns(self):
+        for w in self.tag_frame.winfo_children():
+            w.destroy()
+        self._tag_btns = {}
+        all_tags = self.app.data.get('tags', [])
+        chosen = [tag_by_id(all_tags, tid) for tid in self.tags]
+        chosen = [t for t in chosen if t]
+
+        for t in chosen:
+            tid, label, color = t['id'], t['label'], t.get('color', ACCENT)
+            w = max(72, len(label) * 15 + 36)
+            b = RoundedButton(self.tag_frame, f'◆ {label}  ✕', lambda k=tid: self._remove_tag(k),
+                              width=w, height=30, radius=15, bg=color, fg='white')
+            b._solid = True
+            b._draw()
+            b.pack(side='left', padx=(0, 8))
+            self._tag_btns[tid] = b
+
+    def _open_tag_menu(self):
+        menu = tk.Menu(self, tearoff=0, bg=CARD, fg=INK,
+                       activebackground=ACCENT_L, activeforeground=INK, borderwidth=0,
+                       font=(FONT, 10))
+        avail = [t for t in self.app.data.get('tags', []) if t['id'] not in self.tags]
+        if not avail:
+            menu.add_command(label='暂无可添加标签', command=lambda: None)
+        else:
+            for t in avail:
+                menu.add_command(label=t['label'], command=lambda k=t['id']: self._add_tag(k))
+        self.update_idletasks()
+        menu.tk_popup(self.tag_frame.winfo_rootx(), self.tag_frame.winfo_rooty() + 34)
+
+    def _add_tag(self, tid):
+        if tid not in self.tags:
+            self.tags.append(tid)
+        self._refresh_tag_btns()
+
+    def _remove_tag(self, tid):
+        if tid in self.tags:
+            self.tags.remove(tid)
+        self._refresh_tag_btns()
 
     def _open_dt(self, cur, anchor, callback):
         DateTimePopup(self, cur, anchor, callback)
@@ -1270,6 +1443,7 @@ class TodoEditor(tk.Toplevel):
         self.todo['start'] = start
         self.todo['due'] = due
         self.todo['priority'] = self.prio_var.get()
+        self.todo['tags'] = list(self.tags)
         self.todo['images'] = self.images
         self.todo['attachments'] = self.attachments
         done = self.done_var.get()
@@ -1317,38 +1491,170 @@ class SettingsDialog(tk.Toplevel):
         self.transient(app)
         try:
             app.update_idletasks()
-            x = app.winfo_x() + (app.winfo_width() - 420) // 2
-            y = app.winfo_y() + (app.winfo_height() - 360) // 2
-            self.geometry(f'420x360+{max(0, x)}+{max(0, y)}')
+            x = app.winfo_x() + (app.winfo_width() - 440) // 2
+            y = app.winfo_y() + (app.winfo_height() - 660) // 2
+            self.geometry(f'440x660+{max(0, x)}+{max(0, y)}')
         except Exception:
-            self.geometry('420x360')
+            self.geometry('440x660')
 
-        pad = tk.Frame(self, bg=BG)
-        pad.pack(fill='both', expand=True, padx=18, pady=18)
+        pad_outer = tk.Frame(self, bg=BG)
+        pad_outer.pack(fill='both', expand=True)
+        self.set_cv, pad, self.set_vsb = make_scroll(pad_outer)
+        inner = tk.Frame(pad, bg=BG)
+        inner.pack(fill='both', expand=True, padx=20, pady=(16, 22))
 
-        tk.Label(pad, text='设置', bg=BG, fg=INK,
+        tk.Label(inner, text='设置', bg=BG, fg=INK,
                  font=(FONT_TITLE, 18, 'bold')).pack(anchor='w')
 
-        tk.Label(pad, text='数据存放位置', bg=BG, fg=SUB,
+        # ---- 优先级管理（列表限高，超出滚轮滚动；添加按钮在容器外）----
+        tk.Label(inner, text='优先级', bg=BG, fg=SUB,
                  font=(FONT, 10)).pack(anchor='w', pady=(16, 4))
-        self.path_label = tk.Label(pad, text='', bg=CARD, fg=INK, justify='left',
+        self.prio_cv, self.prio_list, _ = make_scroll(inner, height=166)
+        RoundedButton(inner, '＋ 添加优先级', lambda: self._open_item('prio'),
+                      width=130, height=30, radius=8, bg=CARD, fg=ACCENT,
+                      font=(FONT, 10)).pack(anchor='w', pady=(6, 0))
+
+        # ---- 标签管理 ----
+        tk.Label(inner, text='标签', bg=BG, fg=SUB,
+                 font=(FONT, 10)).pack(anchor='w', pady=(18, 4))
+        self.tag_cv, self.tag_list, _ = make_scroll(inner, height=166)
+        RoundedButton(inner, '＋ 添加标签', lambda: self._open_item('tag'),
+                      width=130, height=30, radius=8, bg=CARD, fg=ACCENT,
+                      font=(FONT, 10)).pack(anchor='w', pady=(6, 0))
+
+        # ---- 数据存放位置 ----
+        tk.Label(inner, text='数据存放位置', bg=BG, fg=SUB,
+                 font=(FONT, 10)).pack(anchor='w', pady=(20, 4))
+        self.path_label = tk.Label(inner, text='', bg=CARD, fg=INK, justify='left',
                                    wraplength=360, font=(FONT, 10), anchor='w')
         self.path_label.pack(fill='x', ipady=8)
-        btns = tk.Frame(pad, bg=BG)
+        btns = tk.Frame(inner, bg=BG)
         btns.pack(fill='x', pady=(10, 0))
         RoundedButton(btns, '更改目录', self._choose_dir, width=100, height=32, radius=8,
                       bg=CARD, fg=INK, font=(FONT, 10)).pack(side='left')
         RoundedButton(btns, '恢复默认', self._reset_dir, width=100, height=32, radius=8,
                       bg=CARD, fg=INK, font=(FONT, 10)).pack(side='left', padx=(10, 0))
 
-        tk.Label(pad, text='备份', bg=BG, fg=SUB,
+        tk.Label(inner, text='备份', bg=BG, fg=SUB,
                  font=(FONT, 10)).pack(anchor='w', pady=(20, 4))
-        RoundedButton(pad, '导出备份（zip）', self._export, width=150, height=32, radius=8,
+        RoundedButton(inner, '导出备份（zip）', self._export, width=150, height=32, radius=8,
                       bg=ACCENT, fg='white', bold=True, hover=ACCENT_H).pack(anchor='w')
 
-        tk.Label(pad, text='数据包含待办记录与上传的图片；默认存放在程序同级目录。',
+        tk.Label(inner, text='数据包含待办记录与上传的图片；默认存放在程序同级目录。',
                  bg=BG, fg=SUB, font=(FONT, 9), wraplength=360, justify='left').pack(anchor='w', pady=(18, 0))
+
+        self._refresh_managers()
         self._refresh_path()
+
+    # ---------- 优先级 / 标签 通用管理 ----------
+    def _items(self, kind):
+        return self.app.data['priorities'] if kind == 'prio' else self.app.data['tags']
+
+    def _refresh_managers(self):
+        self._render_rows(self.prio_list, 'prio')
+        self._render_rows(self.tag_list, 'tag')
+
+    def _render_rows(self, container, kind):
+        for w in container.winfo_children():
+            w.destroy()
+        for item in self._items(kind):
+            rowf = tk.Frame(container, bg=CARD)
+            rowf.pack(fill='x', pady=3)
+            tk.Frame(rowf, width=14, height=18, bg=item.get('color', ACCENT)).pack(
+                side='left', padx=(10, 10), pady=8)
+            tk.Label(rowf, text=item.get('label', ''), bg=CARD, fg=INK,
+                     font=(FONT, 10), anchor='w').pack(side='left', fill='x', expand=True)
+            RoundedButton(rowf, '编辑', lambda it=item: self._open_item(kind, it),
+                          width=56, height=28, radius=8, bg=SOFT, fg=INK,
+                          font=(FONT, 9)).pack(side='right', padx=(6, 8))
+            RoundedButton(rowf, '删除', lambda it=item: self._delete_item(kind, it),
+                          width=56, height=28, radius=8, bg=CARD, fg=WARN,
+                          font=(FONT, 9)).pack(side='right')
+
+    def _open_item(self, kind, existing=None):
+        dlg = tk.Toplevel(self)
+        dlg.transient(self)
+        dlg.configure(bg=BG)
+        dlg.resizable(False, False)
+        dlg.title(('编辑' if existing else '添加') + ('优先级' if kind == 'prio' else '标签'))
+        dlg_width, dlg_height = 340, 220
+        self.update_idletasks()
+        px, py = self.winfo_x(), self.winfo_y()
+        pw, ph = self.winfo_width(), self.winfo_height()
+        dx = max(0, px + (pw - dlg_width) // 2)
+        dy = max(0, py + (ph - dlg_height) // 2)
+        dlg.geometry(f'{dlg_width}x{dlg_height}+{dx}+{dy}')
+
+        name_var = tk.StringVar(value=existing.get('label', '') if existing else '')
+        color_var = tk.StringVar(value=existing.get('color', ACCENT) if existing else ACCENT)
+
+        tk.Label(dlg, text='名称', bg=BG, fg=SUB, font=(FONT, 10)).pack(anchor='w', padx=18, pady=(16, 4))
+        RoundedEntry(dlg, width=280, height=32, textvariable=name_var, font=(FONT, 11)).pack(anchor='w', padx=18)
+
+        tk.Label(dlg, text='颜色', bg=BG, fg=SUB, font=(FONT, 10)).pack(anchor='w', padx=18, pady=(12, 4))
+        crow = tk.Frame(dlg, bg=BG)
+        crow.pack(anchor='w', padx=18)
+        preview = tk.Frame(crow, width=28, height=28, bg=normalize_color(color_var.get()) or ACCENT,
+                           highlightthickness=1, highlightbackground=LINE)
+        preview.pack(side='left', padx=(0, 10))
+        color_entry = RoundedEntry(crow, width=150, height=32, textvariable=color_var, font=(FONT, 10))
+        color_entry.pack(side='left')
+
+        def pick():
+            cur = normalize_color(color_var.get()) or ACCENT
+            res = colorchooser.askcolor(color=cur, parent=dlg)
+            if res and res[1]:
+                color_var.set(res[1].upper())
+                preview.config(bg=res[1])
+
+        RoundedButton(crow, '取色器', pick, width=76, height=32, radius=8, bg=CARD, fg=INK,
+                      font=(FONT, 10)).pack(side='left', padx=(10, 0))
+
+        def commit():
+            label = name_var.get().strip()
+            if not label:
+                messagebox.showwarning('提示', '请填写名称', parent=dlg)
+                return
+            color = normalize_color(color_var.get())
+            if not color:
+                messagebox.showwarning('颜色格式有误', '颜色应为 #RRGGBB 六位十六进制，例如 #0071E3', parent=dlg)
+                return
+            self._commit(kind, existing, label, color)
+            dlg.destroy()
+
+        btns = tk.Frame(dlg, bg=BG)
+        btns.pack(side='bottom', pady=16)
+        RoundedButton(btns, '取消', dlg.destroy, width=88, height=32, radius=8,
+                      bg=CARD, fg=INK, font=(FONT, 10)).pack(side='right', padx=(10, 0))
+        RoundedButton(btns, '确定', commit, width=88, height=32, radius=8,
+                      bg=ACCENT, fg='white', bold=True, hover=ACCENT_H).pack(side='right')
+
+    def _commit(self, kind, existing, label, color):
+        items = self._items(kind)
+        if existing:
+            for it in items:
+                if it['id'] == existing['id']:
+                    it['label'] = label
+                    it['color'] = color
+                    break
+        else:
+            prefix = 'p' if kind == 'prio' else 't'
+            items.append({'id': prefix + uuid.uuid4().hex[:8], 'label': label, 'color': color})
+        self.app.save_and_refresh()
+        self._refresh_managers()
+
+    def _delete_item(self, kind, item):
+        label = item.get('label', '')
+        if not messagebox.askyesno('删除', f'确定删除{("优先级" if kind == "prio" else "标签")}「{label}」吗？', parent=self):
+            return
+        items = self._items(kind)
+        items[:] = [it for it in items if it['id'] != item['id']]
+        if kind == 'tag':
+            for t in self.app.data['todos']:
+                if t.get('tags'):
+                    t['tags'] = [x for x in t['tags'] if x != item['id']]
+        self.app.save_and_refresh()
+        self._refresh_managers()
 
     def _refresh_path(self):
         custom = bool(_load_config().get('data_dir'))
@@ -1414,6 +1720,7 @@ class TodoApp(tk.Tk):
 
         self.title('MyToDo · 轻量待办')
         self.configure(bg=BG)
+        self.bind_all('<MouseWheel>', _global_wheel)
         style = ttk.Style(self)
         style.configure('Light.Vertical.TScrollbar', background=LINE, troughcolor=BG,
                         bordercolor=BG, arrowcolor=SUB, width=10)
@@ -1489,10 +1796,10 @@ class TodoApp(tk.Tk):
         self.sort_dir_btn.pack(side='left', padx=(0, 14))
 
         tk.Label(bar1, text='筛选', bg='#ECECF1', fg=SUB, font=(FONT, 10)).pack(side='left')
-        filter_map = {'all': '全部', 'active': '进行中', 'done': '已完成'}
+        filter_map = {'all': '全部', 'active': '进行中', 'done': '已完成', 'overdue': '已逾期'}
         self.filter_var = tk.StringVar(value=filter_map.get(self.data.get('filter', 'all'), '全部'))
         self.filter_drop = Dropdown(bar1, self.filter_var, list(filter_map.values()),
-                                    self._set_filter, width=96, font=(FONT_BODY, 10))
+                                    self._set_filter, width=112, font=(FONT_BODY, 10))
         self.filter_drop.pack(side='left', padx=(4, 0))
 
         # 第二行：搜索（左）+ 管理（右）
@@ -1523,7 +1830,7 @@ class TodoApp(tk.Tk):
         self.save_and_refresh()
 
     def _set_filter(self, label):
-        m = {'全部': 'all', '进行中': 'active', '已完成': 'done'}
+        m = {'全部': 'all', '进行中': 'active', '已完成': 'done', '已逾期': 'overdue'}
         self.data['filter'] = m.get(label, 'all')
         self.save_and_refresh()
 
@@ -1602,20 +1909,9 @@ class TodoApp(tk.Tk):
 
         wrap = tk.Frame(self, bg=BG)
         wrap.pack(fill='both', expand=True, padx=12, pady=(4, 8))
-        self.canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
+        self.canvas, self.inner, _vsb = make_scroll(wrap)
         self._list_bg_img = None
-        vsb = ttk.Scrollbar(wrap, orient='vertical', command=self.canvas.yview,
-                            style='Light.Vertical.TScrollbar')
-        self.canvas.configure(yscrollcommand=vsb.set)
-        vsb.pack(side='right', fill='y')
-        self.canvas.pack(side='left', fill='both', expand=True)
-        self.inner = tk.Frame(self.canvas, bg=BG)
-        self._win = self.canvas.create_window((0, 0), window=self.inner, anchor='nw')
-        self.inner.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
-        self.canvas.bind('<Configure>', self._paint_list_bg)
-        self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfig(self._win, width=e.width))
-        self.canvas.bind('<Enter>', lambda e: self.canvas.bind_all('<MouseWheel>', self._wheel))
-        self.canvas.bind('<Leave>', lambda e: self.canvas.unbind_all('<MouseWheel>'))
+        self.canvas.bind('<Configure>', self._paint_list_bg, add='+')
 
     def _paint_list_bg(self, e=None):
         c = self.canvas
@@ -1628,9 +1924,6 @@ class TodoApp(tk.Tk):
         c.create_image(0, 0, image=self._list_bg_img, anchor='nw', tags='bg')
         c.tag_lower('bg')
 
-    def _wheel(self, e):
-        self.canvas.yview_scroll(int(-e.delta / 120), 'units')
-
     def save_and_refresh(self):
         save_data(self.data)
         sweep_orphan_images(self.data)
@@ -1639,10 +1932,14 @@ class TodoApp(tk.Tk):
     def _visible(self):
         todos = list(self.data['todos'])
         f = self.data.get('filter', 'all')
+        now = datetime.now()
         if f == 'active':
             todos = [t for t in todos if not t.get('done')]
         elif f == 'done':
             todos = [t for t in todos if t.get('done')]
+        elif f == 'overdue':
+            todos = [t for t in todos if not t.get('done')
+                     and (parse_dt(t.get('due')) or datetime.max) < now]
         q = self.search_var.get().strip().lower()
         if q:
             todos = [t for t in todos if self._match_query(t, q)]
@@ -1656,6 +1953,12 @@ class TodoApp(tk.Tk):
         for a in t.get('attachments', []) or []:
             name = os.path.basename(a.get('path', '').rstrip('\\/')).lower()
             if q in name:
+                return True
+        tag_ids = t.get('tags', []) or []
+        tags = self.data.get('tags', [])
+        for tid in tag_ids:
+            tag = tag_by_id(tags, tid)
+            if tag and q in tag.get('label', '').lower():
                 return True
         return False
 
@@ -1719,7 +2022,11 @@ class TodoApp(tk.Tk):
 
         body = card.content
         # 左侧色条
-        bar_color = ACCENT if done else PRIORITY.get(todo.get('priority', 'normal'), PRIORITY['normal'])[1]
+        if done:
+            bar_color = ACCENT
+        else:
+            bar_color = prio_by_id(self.data.get('priorities', DEFAULT_PRIORITIES),
+                                   todo.get('priority', 'normal')).get('color', ACCENT)
         tk.Frame(body, width=4, bg=bar_color).pack(side='left', fill='y', padx=(0, 8))
 
         col = tk.Frame(body, bg=CARD)
@@ -1768,16 +2075,41 @@ class TodoApp(tk.Tk):
             color = WARN if overdue else SUB
             tk.Label(meta, text='截止 ' + fmt_short(due) + (' · 已逾期' if overdue else ''),
                      bg=CARD, fg=color, font=(FONT, 9)).pack(side='left', padx=(0, 10))
-        pr = todo.get('priority', 'normal')
-        p_label, p_color = PRIORITY.get(pr, PRIORITY['normal'])
-        tk.Label(meta, text=p_label + '优先级', bg=CARD, fg=p_color,
+        pr = prio_by_id(self.data.get('priorities', DEFAULT_PRIORITIES),
+                        todo.get('priority', 'normal'))
+        tk.Label(meta, text=pr.get('label', '普通') + '优先级', bg=CARD, fg=pr.get('color', ACCENT),
                  font=(FONT, 9, 'bold')).pack(side='left', padx=(0, 10))
 
-        note = todo.get('note', '')
+        tag_ids = todo.get('tags', []) or []
+        if tag_ids:
+            tag_row = tk.Frame(col, bg=CARD)
+            tag_row.pack(fill='x', pady=(4, 0))
+            tag_font = tkfont.Font(font=(FONT, 9))
+            for tid in tag_ids:
+                t = tag_by_id(self.data.get('tags', []), tid)
+                if not t:
+                    continue
+                label, color = t.get('label', ''), t.get('color', ACCENT)
+                text = '◆ ' + label
+                cw, ch = tag_font.measure(text) + 22, 22
+                cap = tk.Canvas(tag_row, width=cw, height=ch, bg=CARD, highlightthickness=0)
+                draw_rrect(cap, 1, 1, cw - 2, ch - 2, 10, fill=color)
+                cap.create_text(cw / 2, ch / 2, text=text, fill='white', font=(FONT, 9))
+                cap.pack(side='left', padx=(0, 8))
+
+        note = ' '.join(todo.get('note', '').split())
         if note:
-            preview = note if len(note) <= 40 else note[:40] + '…'
-            nlbl = tk.Label(col, text=preview, bg=CARD, fg=SUB, anchor='w',
-                            font=(FONT, 9), wraplength=360, justify='left')
+            note_font = tkfont.Font(font=(FONT, 9))
+            max_w = 360
+            if note_font.measure(note) > max_w:
+                out = ''
+                for ch in note:
+                    if note_font.measure(out + ch + '…') > max_w:
+                        break
+                    out += ch
+                note = out + '…'
+            nlbl = tk.Label(col, text=note, bg=CARD, fg=SUB, anchor='w',
+                            font=(FONT, 9), justify='left')
             nlbl.pack(fill='x', pady=(4, 0))
             if not self.multi_mode:
                 nlbl.bind('<Button-1>', lambda e, t=todo: self.open_editor(t))
@@ -1938,7 +2270,7 @@ class TodoApp(tk.Tk):
 
     def new_todo(self):
         todo = {'title': '', 'note': '', 'start': '', 'due': '', 'priority': 'normal',
-                'images': [], 'done': False, 'created': '', 'completed_at': None}
+                'tags': [], 'images': [], 'done': False, 'created': '', 'completed_at': None}
         TodoEditor(self, self, todo, is_new=True)
 
     def open_editor(self, todo):
