@@ -1,0 +1,21 @@
+# 构建产物
+build/
+dist/
+releases/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 运行日志
+*.log
+
+# 本地数据与配置（含待办数据、图片、用户设置，不入库）
+*.json
+images/[!logo]*
+!images/logo.png
+
+# 系统文件
+Thumbs.db
+.DS_Store

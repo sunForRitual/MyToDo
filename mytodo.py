@@ -1,0 +1,1953 @@
+# -*- coding: utf-8 -*-
+"""
+MyToDo —— 轻量待办（Win11 Fluent 风格）
+单文件 tkinter 应用：代办列表 + 编辑卡，支持按开始/截止时间排序、插入图片、记录实际完成时间。
+"""
+import json
+import os
+import sys
+import uuid
+import shutil
+import calendar
+import ctypes
+import subprocess
+import zipfile
+from datetime import datetime, timedelta
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+try:
+    from PIL import Image, ImageTk, ImageDraw, ImageGrab
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
+try:
+    import pystray
+    HAS_TRAY = True
+except ImportError:
+    HAS_TRAY = False
+
+# ---------------------------------------------------------------- 路径
+def _base_dir():
+    if getattr(sys, 'frozen', False):
+        d = os.path.dirname(sys.executable)
+    else:
+        d = os.path.dirname(os.path.abspath(__file__))
+    if _is_writable(d):
+        return d
+    return os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'MyToDo')
+
+def _is_writable(d):
+    try:
+        probe = os.path.join(d, '.write_probe')
+        with open(probe, 'w', encoding='utf-8') as f:
+            f.write('x')
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+# 配置文件固定放在基础目录，切换数据目录后仍能找到
+CONFIG_FILE = os.path.join(_base_dir(), 'mytodo_config.json')
+
+def _load_config():
+    try:
+        if os.path.exists(CONFIG_FILE):
+            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {}
+
+def _resolve_data_dir():
+    custom = _load_config().get('data_dir')
+    if custom and os.path.isdir(custom) and _is_writable(custom):
+        return os.path.abspath(custom)
+    return _base_dir()
+
+DATA_DIR = _resolve_data_dir()
+IMAGES_DIR = os.path.join(DATA_DIR, 'images')
+DATA_FILE = os.path.join(DATA_DIR, 'mytodo_data.json')
+os.makedirs(IMAGES_DIR, exist_ok=True)
+
+def _migrate_images(src_dir, dst_dir):
+    os.makedirs(dst_dir, exist_ok=True)
+    if not os.path.isdir(src_dir):
+        return
+    for fn in os.listdir(src_dir):
+        src = os.path.join(src_dir, fn)
+        dst = os.path.join(dst_dir, fn)
+        if os.path.isfile(src) and not os.path.exists(dst):
+            shutil.copy2(src, dst)
+
+def set_data_dir(new_dir):
+    """切换用户数据目录：迁移现有 JSON 与图片，写配置并更新全局路径。"""
+    global DATA_DIR, IMAGES_DIR, DATA_FILE
+    new_dir = os.path.abspath(new_dir)
+    os.makedirs(new_dir, exist_ok=True)
+    new_images = os.path.join(new_dir, 'images')
+    old_data, new_data = DATA_FILE, os.path.join(new_dir, 'mytodo_data.json')
+    if os.path.exists(old_data) and not os.path.exists(new_data):
+        shutil.copy2(old_data, new_data)
+    _migrate_images(IMAGES_DIR, new_images)
+    cfg = _load_config(); cfg['data_dir'] = new_dir
+    with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    DATA_DIR, IMAGES_DIR, DATA_FILE = new_dir, new_images, new_data
+
+def reset_data_dir():
+    """清除自定义目录，回到默认位置并迁移数据。"""
+    global DATA_DIR, IMAGES_DIR, DATA_FILE
+    default = _base_dir()
+    cfg = _load_config(); cfg.pop('data_dir', None)
+    try:
+        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+    def_images = os.path.join(default, 'images')
+    old_data, new_data = DATA_FILE, os.path.join(default, 'mytodo_data.json')
+    if os.path.exists(old_data) and not os.path.exists(new_data):
+        shutil.copy2(old_data, new_data)
+    _migrate_images(IMAGES_DIR, def_images)
+    DATA_DIR, IMAGES_DIR, DATA_FILE = default, def_images, new_data
+
+def export_backup(zip_path):
+    """把数据 JSON 与图片打包成 zip 备份。"""
+    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
+        if os.path.exists(DATA_FILE):
+            z.write(DATA_FILE, 'mytodo_data.json')
+        if os.path.isdir(IMAGES_DIR):
+            for fn in os.listdir(IMAGES_DIR):
+                p = os.path.join(IMAGES_DIR, fn)
+                if os.path.isfile(p):
+                    z.write(p, os.path.join('images', fn))
+
+def resource_path(name):
+    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+# ---------------------------------------------------------------- Bento / Apple 配色
+BG       = '#F5F5F7'   # 浅灰背景
+CARD     = '#FFFFFF'   # 卡片白
+INK      = '#1D1D1F'   # 主文字
+SUB      = '#86868B'   # 次要文字
+ACCENT   = '#0071E3'   # 苹果蓝
+ACCENT_D = '#0066C0'
+ACCENT_H = '#0077ED'   # 蓝按钮 hover
+ACCENT_L = '#E8F1FB'   # 浅蓝底
+LINE     = '#E8E8ED'   # 浅灰边框
+SOFT     = '#F5F5F7'   # 次级按钮底
+WARN     = '#FF3B30'   # 苹果红
+CHK_LINE = '#D2D2D7'
+
+PRIORITY = {
+    'high':   ('高', '#FF3B30'),
+    'normal': ('普通', '#0071E3'),
+    'low':    ('低', '#8E8E93'),
+}
+
+# ---- 加载随包携带的设计字体 ----
+def _load_bundle_fonts():
+    loaded = []
+    fdir = resource_path('fonts')
+    if os.path.isdir(fdir):
+        for fn in ('SpaceGrotesk.ttf', 'IBMPlexSans.ttf'):
+            p = os.path.join(fdir, fn)
+            if os.path.exists(p):
+                try:
+                    ctypes.windll.gdi32.AddFontResourceW(p)
+                    loaded.append(p)
+                except Exception:
+                    pass
+    return loaded
+
+_LOADED_FONTS = _load_bundle_fonts()
+
+import tkinter.font as tkfont
+
+def _resolve_family(pref, fallback):
+    try:
+        f = tkfont.Font(family=pref, size=10)
+        if f.actual('family') == pref:
+            return pref
+    except Exception:
+        pass
+    return fallback
+
+FONT_TITLE = _resolve_family('SF Pro Display', 'Segoe UI Semibold')
+FONT_BODY  = _resolve_family('SF Pro Text', 'Microsoft YaHei UI')
+FONT = FONT_BODY
+
+# ---------------------------------------------------------------- 圆角工具
+def rrect_points(x, y, w, h, r):
+    r = min(r, w / 2, h / 2)
+    return [
+        x + r, y, x + w - r, y,
+        x + w, y, x + w, y,
+        x + w, y + r, x + w, y + h - r,
+        x + w, y + h, x + w, y + h,
+        x + w - r, y + h, x + r, y + h,
+        x, y + h, x, y + h,
+        x, y + h - r, x, y + r,
+        x, y, x, y,
+        x + r, y,
+    ]
+
+def draw_rrect(cv, x, y, w, h, r, fill=None, outline=None, width=1):
+    pts = rrect_points(x, y, w, h, r)
+    if fill:
+        cv.create_polygon(pts, smooth=True, fill=fill, outline=outline or '', width=width)
+    if outline:
+        cv.create_polygon(pts, smooth=True, fill='', outline=outline, width=width)
+
+def _hex_rgb(h):
+    h = h.lstrip('#')
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+def _round_gradient(w, h, radius, top, bottom, outline=None):
+    w = max(1, int(w)); h = max(1, int(h))
+    base = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(base)
+    tr, br = _hex_rgb(top), _hex_rgb(bottom)
+    for y in range(h):
+        t = y / (h - 1) if h > 1 else 0
+        c = tuple(int(tr[i] + (br[i] - tr[i]) * t) for i in range(3))
+        d.line([(0, y), (w, y)], fill=c + (255,))
+    mask = Image.new('L', (w, h), 0)
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=255)
+    base.putalpha(mask)
+    if outline:
+        d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius,
+                            outline=_hex_rgb(outline) + (255,), width=1)
+    return base
+
+# ---------------------------------------------------------------- 圆角渐变按钮（按压效果）
+class RoundedButton(tk.Canvas):
+    GRADS = {
+        'blue':  {'normal': ('#0A84FF', '#0071E3'), 'hover': ('#1E90FF', '#0077ED'), 'press': ('#0066C0', '#005AB8')},
+        'red':   {'normal': ('#FF5148', '#FF3B30'), 'hover': ('#FF5E55', '#FF453A'), 'press': ('#E6352C', '#D93025')},
+        'light': {'normal': ('#F0F7FF', '#E8F1FB'), 'hover': ('#EAF3FF', '#DCECFB'), 'press': ('#DCEAF7', '#CFE2F4')},
+        'dim':   {'normal': ('#9A9AA0', '#8E8E93'), 'hover': ('#A6A6AC', '#96969B'), 'press': ('#86868C', '#7A7A80')},
+        'gray':  {'normal': ('#FFFFFF', '#F2F2F5'), 'hover': ('#FFFFFF', '#ECECEF'), 'press': ('#ECECEF', '#E0E0E4')},
+        'ghost': {'normal': ('#FFFFFF', '#FFFFFF'), 'hover': ('#F5F5F7', '#F5F5F7'), 'press': ('#ECECEF', '#ECECEF')},
+    }
+
+    def __init__(self, master, text, command, width=96, height=34, radius=10,
+                 bg=CARD, fg=INK, hover=None, font=None, bold=False, transparent=False):
+        super().__init__(master, width=width, height=height, bg=master['bg'],
+                         highlightthickness=0, relief='flat')
+        self.command = command
+        self._normal = bg
+        self._hover = hover
+        self._pressed = False
+        self._hover_active = False
+        self._transparent = transparent
+        self._fg = fg
+        self._radius = radius
+        self._bw, self._bh = width, height
+        self._font = font or (FONT, 10, 'bold' if bold else 'normal')
+        self._text = text
+        self._photo = None
+        self._draw()
+        self.bind('<ButtonPress-1>', self._press)
+        self.bind('<ButtonRelease-1>', self._release)
+        self.bind('<Enter>', self._enter)
+        self.bind('<Leave>', self._leave)
+
+    def _kind(self):
+        if self._transparent:
+            return 'plain'
+        if self._text == '✕':
+            return 'clear'
+        if self._normal == ACCENT:
+            return 'blue'
+        if self._normal == WARN:
+            return 'red'
+        if self._fg == WARN:
+            return 'ghost'
+        if self._normal in ('#8E8E93', '#6B6B6B'):
+            return 'dim'
+        if self._normal == ACCENT_L:
+            return 'light'
+        return 'gray'
+
+    def _enter(self, _e):
+        self._hover_active = True
+        self._draw()
+
+    def _leave(self, _e):
+        self._hover_active = False
+        self._draw()
+
+    def _press(self, _e):
+        self._pressed = True
+        self._draw()
+
+    def _release(self, e):
+        self._pressed = False
+        inside = 0 <= e.x <= self._bw and 0 <= e.y <= self._bh
+        self._hover_active = inside
+        self._draw()
+        if inside:
+            self.command()
+
+    def _draw(self, *_a):
+        self.delete('all')
+        state = 'press' if self._pressed else ('hover' if self._hover_active else 'normal')
+        kind = self._kind()
+        dy = 1 if self._pressed else 0
+        if kind not in ('clear', 'plain'):
+            top, bottom = self.GRADS[kind][state]
+            outline = None if kind in ('blue', 'red', 'dim') else LINE
+            if HAS_PIL:
+                img = _round_gradient(self._bw, self._bh, self._radius, top, bottom, outline)
+                self._photo = ImageTk.PhotoImage(img)
+                self.create_image(0, 0, image=self._photo, anchor='nw')
+            else:
+                draw_rrect(self, 1, 1 + dy, self._bw - 2, self._bh - 2, self._radius,
+                           fill=bottom, outline=outline, width=1)
+        self.create_text(self._bw / 2, self._bh / 2 + dy, text=self._text,
+                         fill=self._fg, font=self._font)
+
+# ---------------------------------------------------------------- 圆角输入框
+class RoundedEntry(tk.Canvas):
+    def __init__(self, master, width=160, height=32, textvariable=None,
+                 font=None, radius=10, bg=CARD, transparent=False):
+        super().__init__(master, width=width, height=height, bg=master['bg'],
+                         highlightthickness=0)
+        entry_bg = master['bg'] if transparent else bg
+        if not transparent:
+            draw_rrect(self, 1, 1, width - 2, height - 2, radius, fill=bg, outline=LINE, width=1)
+        self.entry = tk.Entry(self, textvariable=textvariable, relief='flat', bd=0,
+                              bg=entry_bg, fg=INK, font=font or (FONT, 11),
+                              highlightthickness=0)
+        self.create_window(12, height / 2, window=self.entry, anchor='w', width=width - 24)
+
+# ---------------------------------------------------------------- 透明下拉框
+class Dropdown(tk.Frame):
+    def __init__(self, master, variable, options, on_select, width=110, font=None):
+        super().__init__(master, bg=master['bg'])
+        self.var = variable
+        self.options = options
+        self.on_select = on_select
+        self._font = font or (FONT_BODY, 10)
+        self._menu = tk.Menu(self, tearoff=0, bg=CARD, fg=INK,
+                             activebackground=ACCENT_L, activeforeground=INK,
+                             borderwidth=0, font=self._font)
+        for opt in options:
+            self._menu.add_command(label=opt, command=lambda o=opt: self._pick(o))
+        self._btn = RoundedButton(self, self._label_text(), self._open,
+                                  width=width, height=30, bg=CARD,
+                                  fg=INK, font=self._font)
+        self._btn.pack()
+        variable.trace_add('write', lambda *a: self._refresh())
+
+    def _label_text(self):
+        return self.var.get() + '  ▾'
+
+    def _open(self):
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height() + 2
+        self._menu.tk_popup(x, y)
+
+    def _pick(self, opt):
+        self.var.set(opt)
+        self.on_select(opt)
+
+    def _refresh(self):
+        self._btn._text = self._label_text()
+        self._btn._draw()
+
+# ---------------------------------------------------------------- 圆角勾选框
+class RoundedCheck(tk.Canvas):
+    def __init__(self, master, value=False, command=None, size=20):
+        super().__init__(master, width=size, height=size, bg=master['bg'],
+                         highlightthickness=0)
+        self.value = value
+        self.command = command
+        self._size = size
+        self._draw()
+        self.bind('<Button-1>', self._click)
+
+    def _click(self, e):
+        self.value = not self.value
+        self._draw()
+        if self.command:
+            self.command(self.value)
+
+    def _draw(self):
+        self.delete('all')
+        s = self._size
+        if self.value:
+            draw_rrect(self, 0, 0, s, s, 5, fill=ACCENT, outline=ACCENT)
+            self.create_line(5, 10, 8.5, 14, 15, 6, fill='white', width=2, smooth=True)
+        else:
+            draw_rrect(self, 0.5, 0.5, s - 1, s - 1, 5, fill=CARD, outline=CHK_LINE, width=1.5)
+
+# ---------------------------------------------------------------- 圆角卡片
+class RoundedCard(tk.Canvas):
+    def __init__(self, master, on_click=None, radius=14):
+        super().__init__(master, bg=BG, highlightthickness=0)
+        self._radius = radius
+        self.on_click = on_click
+        self.content = tk.Frame(self, bg=CARD)
+        self._ch = 0
+        self._last = (0, 0)
+        self._hover = False
+        self._last_hover = False
+        self.bind('<Configure>', self._redraw)
+        for w in (self, self.content):
+            w.bind('<Enter>', self._on_enter)
+            w.bind('<Leave>', self._on_leave)
+            if on_click:
+                w.bind('<Button-1>', lambda e: on_click())
+
+    def fit(self):
+        self._ch = self.content.winfo_reqheight()
+        self._redraw(None)
+
+    def _on_enter(self, _e):
+        self._hover = True
+        self._redraw(None)
+
+    def _on_leave(self, _e):
+        self._hover = False
+        self._redraw(None)
+
+    def _redraw(self, e):
+        w = self.winfo_width()
+        if w <= 1:
+            return
+        h = self._ch + 18
+        if (w, h) == self._last and self._last_hover == self._hover:
+            return
+        self._last = (w, h)
+        self._last_hover = self._hover
+        self.config(height=h)
+        self.delete('all')
+        shadow = '#D6D7DC' if self._hover else '#E6E7E8'
+        outline = LINE if not self._hover else '#D8DDE6'
+        draw_rrect(self, 2, 5, w - 4, h - 5, self._radius, fill=shadow)
+        draw_rrect(self, 0, 0, w - 2, h - 2, self._radius, fill=CARD, outline=outline, width=1)
+        self.content.place(x=12, y=9, width=w - 24, height=self._ch)
+
+# ---------------------------------------------------------------- 时间工具
+FMT_DATE = '%Y-%m-%d'
+FMT_SEC = '%Y-%m-%d %H:%M:%S'
+FMT_MIN = '%Y-%m-%d %H:%M'
+
+def parse_dt(s):
+    if not s:
+        return None
+    for fmt in (FMT_SEC, FMT_MIN, '%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M', FMT_DATE):
+        try:
+            return datetime.strptime(s.strip(), fmt)
+        except (ValueError, TypeError):
+            continue
+    return None
+
+def fmt_short(dt):
+    return dt.strftime('%m-%d %H:%M') if dt else ''
+
+# ---------------------------------------------------------------- 持久化
+def default_data():
+    return {'todos': [], 'sort': {'field': 'due', 'desc': False}, 'filter': 'all'}
+
+def _backup_corrupt_data():
+    """数据文件损坏时先备份原文件，再重置，避免无声丢数据。"""
+    try:
+        if os.path.exists(DATA_FILE):
+            ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+            shutil.copy2(DATA_FILE, DATA_FILE + f'.bak.{ts}')
+    except OSError:
+        pass
+
+def load_data():
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, 'r', encoding='utf-8') as f:
+                d = json.load(f)
+            if isinstance(d, dict) and isinstance(d.get('todos'), list):
+                return d
+        except Exception:
+            _backup_corrupt_data()
+    return default_data()
+
+def save_data(data):
+    tmp = DATA_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, DATA_FILE)
+
+# ---- 图片孤儿回收：未被任何待办引用的图片文件会被清理 ----
+IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'}
+# 应用自带资源，不参与回收
+RESOURCE_FILES = {'logo.png'}
+
+def collect_referenced_images(data):
+    refs = set()
+    for t in data.get('todos', []):
+        for name in t.get('images', []) or []:
+            if name:
+                refs.add(os.path.basename(name))
+    return refs
+
+def sweep_orphan_images(data):
+    """删除图片目录中已无任何待办引用的图片，避免冗余占用空间。"""
+    if not os.path.isdir(IMAGES_DIR):
+        return
+    refs = collect_referenced_images(data)
+    for fn in os.listdir(IMAGES_DIR):
+        if fn in RESOURCE_FILES:
+            continue
+        if os.path.splitext(fn)[1].lower() not in IMAGE_EXTS:
+            continue
+        if fn in refs:
+            continue
+        try:
+            os.remove(os.path.join(IMAGES_DIR, fn))
+        except OSError:
+            pass
+
+# ---- 图片压缩 ----
+MAX_IMG_EDGE = 1280      # 长边最大像素
+JPEG_QUALITY = 85        # JPEG 保存质量
+
+def save_source_image(src_path, data=None):
+    """外部图片压缩长边后存入目录。返回 (文件名, 是否新写入)。"""
+    ext = os.path.splitext(src_path)[1].lower() or '.png'
+    name = uuid.uuid4().hex + ext
+    dest = os.path.join(IMAGES_DIR, name)
+    if HAS_PIL:
+        try:
+            im = Image.open(src_path)
+            if im.mode in ('P', 'LA'):
+                im = im.convert('RGBA')
+            im.thumbnail((MAX_IMG_EDGE, MAX_IMG_EDGE), Image.LANCZOS)
+            if ext in ('.jpg', '.jpeg'):
+                im = im.convert('RGB')
+                im.save(dest, quality=JPEG_QUALITY)
+            else:
+                im.save(dest)
+            return name, True
+        except Exception:
+            pass
+    shutil.copyfile(src_path, dest)
+    return name, True
+
+def save_pil_image(im, data):
+    """保存剪贴板位图，压缩长边后落盘，返回文件名。"""
+    name = uuid.uuid4().hex + '.png'
+    dest = os.path.join(IMAGES_DIR, name)
+    if HAS_PIL:
+        if im.mode in ('P', 'LA'):
+            im = im.convert('RGBA')
+        im.thumbnail((MAX_IMG_EDGE, MAX_IMG_EDGE), Image.LANCZOS)
+        im.save(dest)
+    return name
+
+# ---------------------------------------------------------------- 日历弹层
+class CalendarPopup(tk.Toplevel):
+    def __init__(self, master, current, anchor_widget, on_pick):
+        super().__init__(master)
+        self.on_pick = on_pick
+        self.transient(master)
+        self.title('选择日期')
+        self.configure(bg=CARD)
+        self.resizable(False, False)
+        self.grab_set()
+
+        self.year = current.year if current else datetime.now().year
+        self.month = current.month if current else datetime.now().month
+        self.sel = current
+
+        head = tk.Frame(self, bg=CARD)
+        head.pack(fill='x', padx=12, pady=(12, 4))
+        RoundedButton(head, '‹', self._prev, width=34, height=30, radius=8,
+                     bg=CARD, fg=SUB, font=(FONT, 13, 'bold')).pack(side='left')
+        self.title_lbl = tk.Label(head, bg=CARD, fg=INK, font=(FONT, 12, 'bold'))
+        self.title_lbl.pack(side='left', expand=True)
+        RoundedButton(head, '›', self._next, width=34, height=30, radius=8,
+                     bg=CARD, fg=SUB, font=(FONT, 13, 'bold')).pack(side='right')
+
+        weekdays = ['一', '二', '三', '四', '五', '六', '日']
+        wf = tk.Frame(self, bg=CARD)
+        wf.pack(padx=12)
+        for i, w in enumerate(weekdays):
+            tk.Label(wf, text=w, bg=CARD, fg=SUB, width=4, font=(FONT, 9)).grid(row=0, column=i, pady=2)
+
+        self.grid = tk.Frame(self, bg=CARD)
+        self.grid.pack(padx=12, pady=(2, 12))
+        self._render_days()
+
+        x = anchor_widget.winfo_rootx()
+        y = anchor_widget.winfo_rooty() + anchor_widget.winfo_height() + 4
+        self.geometry(f'+{x}+{y}')
+        self.bind('<Escape>', lambda e: self.destroy())
+
+    def _prev(self):
+        self.month -= 1
+        if self.month < 1:
+            self.month, self.year = 12, self.year - 1
+        self._render_days()
+
+    def _next(self):
+        self.month += 1
+        if self.month > 12:
+            self.month, self.year = 1, self.year + 1
+        self._render_days()
+
+    def _render_days(self):
+        self.title_lbl.config(text=f'{self.year} 年 {self.month} 月')
+        for w in self.grid.winfo_children():
+            w.destroy()
+        first = datetime(self.year, self.month, 1)
+        offset = first.weekday()
+        days = calendar.monthrange(self.year, self.month)[1]
+        today = datetime.now()
+        cells = [None] * offset + [datetime(self.year, self.month, d) for d in range(1, days + 1)]
+        while len(cells) % 7 != 0:
+            cells.append(None)
+        for idx, dt in enumerate(cells):
+            r, c = divmod(idx, 7)
+            if dt is None:
+                tk.Label(self.grid, text='', bg=CARD, width=4).grid(row=r, column=c, padx=1, pady=1)
+                continue
+            selected = self.sel and dt.date() == self.sel.date()
+            is_today = dt.date() == today.date()
+            cell = tk.Canvas(self.grid, width=34, height=30, bg=CARD, highlightthickness=0)
+            cell.grid(row=r, column=c, padx=1, pady=1)
+            bg = ACCENT if selected else CARD
+            fg = 'white' if selected else INK
+            outline = ACCENT if is_today and not selected else ''
+            draw_rrect(cell, 1, 1, 32, 28, 7, fill=bg, outline=outline, width=1.5)
+            cell.create_text(17, 15, text=str(dt.day), fill=fg, font=(FONT, 10))
+            cell.bind('<Button-1>', lambda e, d=dt: self._pick(d))
+
+    def _pick(self, dt):
+        self.on_pick(dt)
+        self.destroy()
+
+
+class _WheelCol(tk.Frame):
+    """单列竖排滚轮选择（时/分/秒）。"""
+    def __init__(self, master, count, current, width=54):
+        super().__init__(master, bg=CARD)
+        self._count = count
+        self.lb = tk.Listbox(self, width=4, height=7, justify='center', relief='flat', bd=0,
+                             bg=CARD, fg=INK, font=(FONT, 11), selectmode='single',
+                             exportselection=False, highlightthickness=0, activestyle='none',
+                             selectbackground=ACCENT, selectforeground='white')
+        for i in range(count):
+            self.lb.insert('end', f'{i:02d}')
+        current = max(0, min(count - 1, current))
+        self.lb.selection_set(current)
+        self.lb.see(current)
+        self.lb.pack()
+        self.lb.bind('<MouseWheel>', self._wheel)
+
+    def _wheel(self, e):
+        cur = self.lb.curselection()
+        cur = cur[0] if cur else 0
+        n = (cur - (1 if e.delta > 0 else -1)) % self._count
+        self.lb.selection_clear(0, 'end')
+        self.lb.selection_set(n)
+        self.lb.see(n)
+
+    def get(self):
+        sel = self.lb.curselection()
+        return sel[0] if sel else 0
+
+
+class DateTimePopup(tk.Toplevel):
+    """日期 + 时间组合选择弹窗：左侧日历，右侧时分秒滚轮。"""
+    def __init__(self, master, current, anchor_widget, on_pick):
+        super().__init__(master)
+        self.on_pick = on_pick
+        self.transient(master)
+        self.title('选择时间')
+        self.configure(bg=CARD)
+        self.resizable(False, False)
+        self.grab_set()
+
+        now = datetime.now()
+        base = current or now
+        self.year, self.month, self.day = base.year, base.month, base.day
+
+        body = tk.Frame(self, bg=CARD)
+        body.pack(padx=14, pady=(12, 6))
+
+        # 左侧日历
+        left = tk.Frame(body, bg=CARD)
+        left.pack(side='left', padx=(0, 16))
+        head = tk.Frame(left, bg=CARD)
+        head.pack(fill='x', pady=(0, 4))
+        RoundedButton(head, '‹', self._prev, width=32, height=28, radius=8,
+                      bg=CARD, fg=SUB, font=(FONT, 13, 'bold')).pack(side='left')
+        self.title_lbl = tk.Label(head, bg=CARD, fg=INK, font=(FONT, 12, 'bold'))
+        self.title_lbl.pack(side='left', expand=True)
+        RoundedButton(head, '›', self._next, width=32, height=28, radius=8,
+                      bg=CARD, fg=SUB, font=(FONT, 13, 'bold')).pack(side='right')
+
+        weekdays = ['一', '二', '三', '四', '五', '六', '日']
+        wf = tk.Frame(left, bg=CARD)
+        wf.pack()
+        for i, w in enumerate(weekdays):
+            tk.Label(wf, text=w, bg=CARD, fg=SUB, width=4, font=(FONT, 9)).grid(row=0, column=i, pady=2)
+        self.grid = tk.Frame(left, bg=CARD)
+        self.grid.pack(pady=(2, 0))
+        self._render_days()
+
+        # 右侧时间滚轮
+        right = tk.Frame(body, bg=CARD)
+        right.pack(side='left')
+        self.w_h = _WheelCol(right, 24, base.hour)
+        self.w_h.pack(side='left')
+        tk.Label(right, text=':', bg=CARD, fg=INK, font=(FONT, 12, 'bold')).pack(side='left', padx=3)
+        self.w_m = _WheelCol(right, 60, base.minute)
+        self.w_m.pack(side='left')
+        tk.Label(right, text=':', bg=CARD, fg=INK, font=(FONT, 12, 'bold')).pack(side='left', padx=3)
+        self.w_s = _WheelCol(right, 60, base.second)
+        self.w_s.pack(side='left')
+
+        foot = tk.Frame(self, bg=CARD)
+        foot.pack(fill='x', padx=14, pady=(6, 12))
+        RoundedButton(foot, '取消', self._cancel, width=72, height=32, bg=SOFT, fg=SUB).pack(side='right', padx=(8, 0))
+        RoundedButton(foot, '确定', self._ok, width=72, height=32, bg=ACCENT, fg='white').pack(side='right')
+
+        x = anchor_widget.winfo_rootx()
+        y = anchor_widget.winfo_rooty() + anchor_widget.winfo_height() + 4
+        self.geometry(f'+{x}+{y}')
+        self.bind('<Escape>', lambda e: self.destroy())
+
+    def _prev(self):
+        self.month -= 1
+        if self.month < 1:
+            self.month, self.year = 12, self.year - 1
+        self._render_days()
+
+    def _next(self):
+        self.month += 1
+        if self.month > 12:
+            self.month, self.year = 1, self.year + 1
+        self._render_days()
+
+    def _render_days(self):
+        self.title_lbl.config(text=f'{self.year} 年 {self.month} 月')
+        for w in self.grid.winfo_children():
+            w.destroy()
+        days = calendar.monthrange(self.year, self.month)[1]
+        self.day = min(self.day, days)
+        first = datetime(self.year, self.month, 1)
+        offset = first.weekday()
+        today = datetime.now()
+        cells = [None] * offset + [datetime(self.year, self.month, d) for d in range(1, days + 1)]
+        while len(cells) % 7 != 0:
+            cells.append(None)
+        for idx, dt in enumerate(cells):
+            r, c = divmod(idx, 7)
+            if dt is None:
+                tk.Label(self.grid, text='', bg=CARD, width=4).grid(row=r, column=c, padx=1, pady=1)
+                continue
+            selected = dt.day == self.day and dt.month == self.month and dt.year == self.year
+            is_today = dt.date() == today.date()
+            cell = tk.Canvas(self.grid, width=34, height=30, bg=CARD, highlightthickness=0)
+            cell.grid(row=r, column=c, padx=1, pady=1)
+            bg = ACCENT if selected else CARD
+            fg = 'white' if selected else INK
+            outline = ACCENT if is_today and not selected else ''
+            draw_rrect(cell, 1, 1, 32, 28, 7, fill=bg, outline=outline, width=1.5)
+            cell.create_text(17, 15, text=str(dt.day), fill=fg, font=(FONT, 10))
+            cell.bind('<Button-1>', lambda e, d=dt: self._pick_day(d))
+
+    def _pick_day(self, dt):
+        self.year, self.month, self.day = dt.year, dt.month, dt.day
+        self._render_days()
+
+    def _ok(self):
+        try:
+            dt = datetime(self.year, self.month, self.day,
+                          self.w_h.get(), self.w_m.get(), self.w_s.get())
+        except ValueError:
+            return
+        self.on_pick(dt)
+        self.destroy()
+
+    def _cancel(self):
+        self.destroy()
+
+# ---------------------------------------------------------------- 编辑卡
+class TodoEditor(tk.Toplevel):
+    def __init__(self, master, app, todo, is_new=False):
+        super().__init__(master)
+        self.app = app
+        self.todo = todo
+        self.is_new = is_new
+        self.images = list(todo.get('images', []))
+        self._thumbs = []
+        self._prio_btns = {}
+        self._added_new = set()   # 本次会话新写入目录的图片（取消时回滚）
+        self._saved = False
+
+        self.title('新建待办' if is_new else '编辑待办')
+        self.configure(bg=BG)
+        self.resizable(True, True)
+        self.transient(master)
+        ew, eh = 480, 700
+        try:
+            master.update_idletasks()
+            mx, my = master.winfo_x(), master.winfo_y()
+            mw, mh = master.winfo_width(), master.winfo_height()
+            x = max(0, mx + (mw - ew) // 2)
+            y = max(0, my + (mh - eh) // 2)
+            self.geometry(f'{ew}x{eh}+{x}+{y}')
+        except Exception:
+            self.geometry(f'{ew}x{eh}')
+        self.minsize(440, 620)
+
+        if is_new:
+            now = datetime.now()
+            todo['start'] = now.strftime(FMT_SEC)
+            tomorrow = now + timedelta(days=1)
+            todo['due'] = tomorrow.strftime('%Y-%m-%d') + ' 23:59:59'
+
+        self.attachments = list(todo.get('attachments', []))
+
+        # ---- 底部固定按钮栏 ----
+        bottom = tk.Frame(self, bg=BG)
+        bottom.pack(side='bottom', fill='x', pady=12)
+        if not is_new:
+            RoundedButton(bottom, '删除', self.delete_todo, width=86, height=36, radius=8,
+                         bg=CARD, fg=WARN, hover=SOFT).pack(side='left', padx=(18, 0))
+        RoundedButton(bottom, '取消', self._on_close, width=86, height=36, radius=10,
+                      bg=SOFT, fg=SUB, hover='#E8E8ED').pack(side='right', padx=(8, 18))
+        RoundedButton(bottom, '保存', self.save, width=86, height=36, radius=8,
+                      bg=ACCENT, fg='white', bold=True, hover=ACCENT_H).pack(side='right')
+
+        # ---- 可滚动表单区 ----
+        outer = tk.Frame(self, bg=BG)
+        outer.pack(side='top', fill='both', expand=True)
+        self.scroll_cv = tk.Canvas(outer, bg=BG, highlightthickness=0)
+        self._form_bg_img = None
+        vsb = ttk.Scrollbar(outer, orient='vertical', command=self.scroll_cv.yview,
+                            style='Light.Vertical.TScrollbar')
+        self.scroll_cv.configure(yscrollcommand=vsb.set)
+        vsb.pack(side='right', fill='y')
+        self.scroll_cv.pack(side='left', fill='both', expand=True)
+        form = tk.Frame(self.scroll_cv, bg=BG)
+        self.form_win = self.scroll_cv.create_window((0, 0), window=form, anchor='nw')
+        form.bind('<Configure>', lambda e: self.scroll_cv.configure(scrollregion=self.scroll_cv.bbox('all')))
+        self.scroll_cv.bind('<Configure>', self._paint_form_bg)
+        self.scroll_cv.bind('<Configure>', lambda e: self.scroll_cv.itemconfig(self.form_win, width=e.width))
+        self.scroll_cv.bind('<Enter>', lambda e: self.scroll_cv.bind_all('<MouseWheel>', self._scroll_wheel))
+        self.scroll_cv.bind('<Leave>', lambda e: self.scroll_cv.unbind_all('<MouseWheel>'))
+
+        row = 0
+        # 标题
+        tk.Label(form, text='标题', bg=BG, fg=SUB, font=(FONT, 10)).grid(
+            row=row, column=0, sticky='w', padx=18, pady=(16, 4))
+        row += 1
+        self.title_var = tk.StringVar(value=todo.get('title', ''))
+        RoundedEntry(form, width=432, height=36, textvariable=self.title_var,
+                     font=(FONT, 12)).grid(row=row, column=0, padx=18, sticky='ew', pady=(0, 8))
+        row += 1
+
+        # 开始时间
+        self._start_dt = parse_dt(todo.get('start', ''))
+        self.start_var = tk.StringVar(value=self._start_dt.strftime(FMT_SEC) if self._start_dt else '')
+        tk.Label(form, text='开始时间', bg=BG, fg=SUB, font=(FONT, 10)).grid(
+            row=row, column=0, sticky='w', padx=18, pady=(4, 4))
+        row += 1
+        f1 = tk.Frame(form, bg=BG)
+        f1.grid(row=row, column=0, sticky='ew', padx=18, pady=(0, 8))
+        self.start_box = RoundedEntry(f1, width=200, height=32, textvariable=self.start_var, font=(FONT, 11))
+        self.start_box.pack(side='left')
+        RoundedButton(f1, '📅', lambda: self._open_dt(self._start_dt, self.start_box, self._on_start_pick),
+                      width=38, height=32, radius=8, bg=ACCENT_L, fg=ACCENT,
+                      font=(FONT, 12)).pack(side='left', padx=(8, 0))
+        row += 1
+
+        # 截止时间
+        self._due_dt = parse_dt(todo.get('due', ''))
+        self.due_var = tk.StringVar(value=self._due_dt.strftime(FMT_SEC) if self._due_dt else '')
+        tk.Label(form, text='截止时间', bg=BG, fg=SUB, font=(FONT, 10)).grid(
+            row=row, column=0, sticky='w', padx=18, pady=(4, 4))
+        row += 1
+        f2 = tk.Frame(form, bg=BG)
+        f2.grid(row=row, column=0, sticky='ew', padx=18, pady=(0, 8))
+        self.due_box = RoundedEntry(f2, width=200, height=32, textvariable=self.due_var, font=(FONT, 11))
+        self.due_box.pack(side='left')
+        RoundedButton(f2, '📅', lambda: self._open_dt(self._due_dt, self.due_box, self._on_due_pick),
+                      width=38, height=32, radius=8, bg=ACCENT_L, fg=ACCENT,
+                      font=(FONT, 12)).pack(side='left', padx=(8, 0))
+        row += 1
+
+        # 优先级
+        tk.Label(form, text='优先级', bg=BG, fg=SUB, font=(FONT, 10)).grid(
+            row=row, column=0, sticky='w', padx=18, pady=(4, 4))
+        row += 1
+        self.prio_var = tk.StringVar(value=todo.get('priority', 'normal'))
+        pf = tk.Frame(form, bg=BG)
+        pf.grid(row=row, column=0, sticky='w', padx=18, pady=(0, 8))
+        for key, (label, _c) in PRIORITY.items():
+            b = RoundedButton(pf, label, lambda k=key: self._set_prio(k),
+                              width=86, height=34, radius=8, bg=CARD, fg=SUB)
+            b.pack(side='left', padx=(0, 10))
+            self._prio_btns[key] = b
+        self._set_prio(self.prio_var.get())
+        row += 1
+
+        # 备注
+        tk.Label(form, text='备注', bg=BG, fg=SUB, font=(FONT, 10)).grid(
+            row=row, column=0, sticky='w', padx=18, pady=(4, 4))
+        row += 1
+        note_wrap = tk.Canvas(form, bg=CARD, highlightthickness=1, highlightbackground=LINE, height=96)
+        note_wrap.grid(row=row, column=0, padx=18, sticky='ew', pady=(0, 8))
+        self.note = tk.Text(note_wrap, height=4, font=(FONT, 11), relief='flat', bd=0,
+                            bg=CARD, fg=INK, wrap='word', highlightthickness=0)
+        self.note.pack(fill='both', expand=True, padx=8, pady=8)
+        self.note.insert('1.0', todo.get('note', ''))
+        row += 1
+
+        # 图片
+        tk.Label(form, text='图片（点击缩略图放大，点 ✕ 删除）', bg=BG, fg=SUB,
+                 font=(FONT, 10)).grid(row=row, column=0, sticky='w', padx=18, pady=(4, 4))
+        row += 1
+        self.thumbs_frame = tk.Frame(form, bg=BG)
+        self.thumbs_frame.grid(row=row, column=0, sticky='ew', padx=18, pady=(0, 4))
+        row += 1
+        btns = tk.Frame(form, bg=BG)
+        btns.grid(row=row, column=0, sticky='w', padx=18, pady=(0, 8))
+        RoundedButton(btns, '＋ 添加图片', self.add_images, width=116, height=34, radius=8,
+                      bg=ACCENT, fg='white', bold=True, hover=ACCENT_H).pack(side='left')
+        RoundedButton(btns, '📋 粘贴图片', self.paste_image, width=116, height=34, radius=8,
+                      bg=CARD, fg=INK, hover=SOFT).pack(side='left', padx=(10, 0))
+        row += 1
+
+        # 相关文件
+        tk.Label(form, text='相关文件（可关联文件或文件夹，点定位在资源管理器中显示）', bg=BG, fg=SUB,
+                 font=(FONT, 10)).grid(row=row, column=0, sticky='w', padx=18, pady=(8, 4))
+        row += 1
+        self.af = tk.Frame(form, bg=BG)
+        self.af.grid(row=row, column=0, sticky='w', padx=18, pady=(0, 6))
+        RoundedButton(self.af, '关联文件', self.add_file_attachments, width=100, height=32, radius=8,
+                      bg=CARD, fg=INK, hover=SOFT).pack(side='left', padx=(0, 10))
+        RoundedButton(self.af, '关联文件夹', self.add_folder_attachment, width=100, height=32, radius=8,
+                      bg=CARD, fg=INK, hover=SOFT).pack(side='left')
+        row += 1
+        self.attach_frame = tk.Frame(form, bg=BG)
+        self.attach_frame.grid(row=row, column=0, sticky='ew', padx=18, pady=(0, 8))
+        row += 1
+
+        # 完成状态
+        self.done_var = tk.BooleanVar(value=bool(todo.get('done')))
+        cf = tk.Frame(form, bg=BG)
+        cf.grid(row=row, column=0, sticky='w', padx=18, pady=(6, 2))
+        self.done_chk = RoundedCheck(cf, value=self.done_var.get(), command=self._toggle_done)
+        self.done_chk.pack(side='left')
+        tk.Label(cf, text='标记为已完成', bg=BG, fg=INK, font=(FONT, 11)).pack(side='left', padx=(8, 12))
+        row += 1
+
+        # 完成时间（可自行编辑）
+        self.completed_at = todo.get('completed_at') or None
+        self._comp_dt = parse_dt(self.completed_at or '')
+        self.comp_var = tk.StringVar(value=self._comp_dt.strftime(FMT_SEC) if self._comp_dt else '')
+        tk.Label(form, text='完成时间', bg=BG, fg=SUB, font=(FONT, 10)).grid(
+            row=row, column=0, sticky='w', padx=18, pady=(4, 4))
+        row += 1
+        cf2 = tk.Frame(form, bg=BG)
+        cf2.grid(row=row, column=0, sticky='w', padx=18, pady=(0, 8))
+        self.comp_box = RoundedEntry(cf2, width=200, height=32, textvariable=self.comp_var, font=(FONT, 11))
+        self.comp_box.pack(side='left')
+        self.comp_btn = RoundedButton(cf2, '📅', self._open_comp,
+                                      width=38, height=32, radius=8, bg=ACCENT_L, fg=ACCENT,
+                                      font=(FONT, 12))
+        self.comp_btn.pack(side='left', padx=(8, 0))
+        row += 1
+        self._set_comp_enabled(self.done_var.get())
+
+        form.grid_columnconfigure(0, weight=1)
+        self.refresh_thumbs()
+        self.refresh_attachments()
+        self.protocol('WM_DELETE_WINDOW', self._on_close)
+        self.bind('<Control-v>', self._on_ctrl_v)
+        self.bind('<Control-V>', self._on_ctrl_v)
+
+    def _on_ctrl_v(self, _e):
+        # 焦点在输入框/下拉框时照常粘贴文本，其余位置按粘贴图片处理
+        w = self.focus_get()
+        if isinstance(w, (tk.Entry, tk.Text, ttk.Combobox)):
+            return
+        self.paste_image()
+
+    def _paint_form_bg(self, e=None):
+        c = self.scroll_cv
+        w, h = c.winfo_width(), c.winfo_height()
+        if w <= 1 or h <= 1 or not HAS_PIL:
+            return
+        img = _round_gradient(w, h, 0, '#ECECF1', '#F7F7FA')
+        self._form_bg_img = ImageTk.PhotoImage(img)
+        c.delete('bg')
+        c.create_image(0, 0, image=self._form_bg_img, anchor='nw', tags='bg')
+        c.tag_lower('bg')
+
+    def _scroll_wheel(self, e):
+        self.scroll_cv.yview_scroll(int(-e.delta / 120), 'units')
+
+    def _set_prio(self, key):
+        self.prio_var.set(key)
+        sel_bg = {'high': WARN, 'normal': ACCENT, 'low': '#8E8E93'}
+        for k, b in self._prio_btns.items():
+            if k == key:
+                b._normal = sel_bg[k]
+                b._hover = sel_bg[k]
+                b._fg = 'white'
+                b._font = (FONT, 10, 'bold')
+                b._draw(sel_bg[k])
+            else:
+                b._normal = CARD
+                b._hover = SOFT
+                b._fg = SUB
+                b._font = (FONT, 10, 'normal')
+                b._draw(CARD)
+
+    def _open_dt(self, cur, anchor, callback):
+        DateTimePopup(self, cur, anchor, callback)
+
+    def _on_start_pick(self, dt):
+        self._start_dt = dt
+        self.start_var.set(dt.strftime(FMT_SEC))
+
+    def _on_due_pick(self, dt):
+        self._due_dt = dt
+        self.due_var.set(dt.strftime(FMT_SEC))
+
+    def _toggle_done(self, value):
+        self.done_var.set(value)
+        if value:
+            self._set_comp_enabled(True)
+            if not self.completed_at:
+                self.completed_at = datetime.now().strftime(FMT_SEC)
+            self._fill_completed(self.completed_at)
+        else:
+            self.completed_at = None
+            self._comp_dt = None
+            self.comp_var.set('')
+            self._set_comp_enabled(False)
+
+    def _fill_completed(self, dt_str):
+        dt = parse_dt(dt_str or '')
+        self._comp_dt = dt
+        self.comp_var.set(dt.strftime(FMT_SEC) if dt else '')
+
+    def _open_comp(self):
+        if not self.done_var.get():
+            return
+        self._open_dt(self._comp_dt, self.comp_box, self._on_comp_pick)
+
+    def _on_comp_pick(self, dt):
+        self._comp_dt = dt
+        self.comp_var.set(dt.strftime(FMT_SEC))
+
+    def _set_comp_enabled(self, enabled):
+        state = 'normal' if enabled else 'disabled'
+        self.comp_box.entry.config(state=state)
+        self.comp_btn._normal = CARD if enabled else SOFT
+        self.comp_btn._fg = SUB if enabled else '#C7C7CC'
+        self.comp_btn._draw(self.comp_btn._normal)
+
+    # -- 相关文件 --
+    def add_file_attachments(self):
+        try:
+            self.lift()
+            self.focus_force()
+            paths = filedialog.askopenfilenames(title='选择要关联的文件（可按住 Ctrl 多选）')
+            for p in paths:
+                if p and not any(a.get('path') == p for a in self.attachments):
+                    self.attachments.append({'type': 'file', 'path': p})
+            self.refresh_attachments()
+        except Exception as e:
+            messagebox.showerror('添加文件失败', str(e), parent=self)
+
+    def add_folder_attachment(self):
+        try:
+            self.lift()
+            self.focus_force()
+            p = filedialog.askdirectory(title='选择要关联的文件夹')
+            if p and not any(a.get('path') == p for a in self.attachments):
+                self.attachments.append({'type': 'folder', 'path': p})
+            self.refresh_attachments()
+        except Exception as e:
+            messagebox.showerror('添加文件夹失败', str(e), parent=self)
+
+    def remove_attachment(self, idx):
+        self.attachments.pop(idx)
+        self.refresh_attachments()
+
+    def locate_attachment(self, item):
+        path = os.path.normpath(item['path'])
+        explorer = os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'explorer.exe')
+
+        def _open(params):
+            # ShellExecuteW 独立传参，由系统处理空格/中文/引号，避免 /select 回退到文档目录
+            ctypes.windll.shell32.ShellExecuteW(None, 'open', explorer, params, None, 1)
+
+        if item['type'] == 'file':
+            if os.path.exists(path):
+                _open('/select,' + path)
+            else:
+                messagebox.showwarning('文件不存在', f'找不到文件：\n{path}', parent=self)
+        else:
+            if os.path.isdir(path):
+                _open(path)
+            else:
+                messagebox.showwarning('文件夹不存在', f'找不到文件夹：\n{path}', parent=self)
+
+    def refresh_attachments(self):
+        for w in self.attach_frame.winfo_children():
+            w.destroy()
+        for idx, item in enumerate(self.attachments):
+            self._render_attach_row(idx, item)
+
+    def _render_attach_row(self, idx, item):
+        path = item['path']
+        name = os.path.basename(path.rstrip('\\/')) or path
+        row = tk.Frame(self.attach_frame, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+        row.pack(fill='x', pady=2)
+        icon = '📄' if item['type'] == 'file' else '📁'
+        tk.Label(row, text=icon, bg=CARD, fg=SUB, font=(FONT, 11)).pack(side='left', padx=(8, 4))
+        tk.Label(row, text=name, bg=CARD, fg=INK, anchor='w', font=(FONT, 10)).pack(
+            side='left', fill='x', expand=True, padx=(0, 8))
+        RoundedButton(row, '定位', lambda it=item: self.locate_attachment(it), width=56, height=26,
+                      radius=6, bg=ACCENT_L, fg=ACCENT, font=(FONT, 9)).pack(side='right', padx=(6, 6))
+        RoundedButton(row, '✕', lambda i=idx: self.remove_attachment(i), width=28, height=26, radius=6,
+                      bg=SOFT, fg=WARN, font=(FONT, 9)).pack(side='right')
+
+    # -- 图片 --
+    def add_images(self):
+        types = [('图片文件', '*.png *.jpg *.jpeg *.gif *.bmp *.webp'), ('所有文件', '*.*')]
+        paths = filedialog.askopenfilenames(title='选择要插入的图片', filetypes=types)
+        if not paths:
+            return
+        for p in paths:
+            try:
+                name, is_new = save_source_image(p, self.app.data)
+                if name not in self.images:
+                    self.images.append(name)
+                if is_new:
+                    self._added_new.add(name)
+            except Exception as e:
+                messagebox.showerror('图片添加失败', f'{os.path.basename(p)}：{e}', parent=self)
+        self.refresh_thumbs()
+
+    def paste_image(self):
+        if not HAS_PIL:
+            messagebox.showwarning('无法粘贴', '缺少 Pillow 库，无法处理剪贴板图片', parent=self)
+            return
+        try:
+            clip = ImageGrab.grabclipboard()
+        except Exception as e:
+            messagebox.showerror('读取剪贴板失败', str(e), parent=self)
+            return
+        if clip is None:
+            messagebox.showinfo('剪贴板为空', '剪贴板里没有图片，可先截图或复制图片', parent=self)
+            return
+        # 复制的文件（可能含图片）
+        if isinstance(clip, list):
+            added = 0
+            for p in clip:
+                ext = os.path.splitext(str(p))[1].lower()
+                if ext in ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'):
+                    try:
+                        name, is_new = save_source_image(str(p), self.app.data)
+                        if name not in self.images:
+                            self.images.append(name)
+                        if is_new:
+                            self._added_new.add(name)
+                        added += 1
+                    except Exception as e:
+                        messagebox.showerror('图片添加失败', f'{os.path.basename(str(p))}：{e}', parent=self)
+            if added:
+                self.refresh_thumbs()
+            else:
+                messagebox.showinfo('无图片文件', '剪贴板中的文件不是支持的图片格式', parent=self)
+            return
+        # 剪贴板位图
+        if isinstance(clip, Image.Image):
+            try:
+                name = save_pil_image(clip, self.app.data)
+                self.images.append(name)
+                self._added_new.add(name)
+                self.refresh_thumbs()
+            except Exception as e:
+                messagebox.showerror('图片保存失败', str(e), parent=self)
+            return
+        messagebox.showinfo('无图片', '剪贴板内容不是图片', parent=self)
+
+    def refresh_thumbs(self):
+        for w in self.thumbs_frame.winfo_children():
+            w.destroy()
+        self._thumbs = []
+        for name in self.images:
+            path = os.path.join(IMAGES_DIR, name)
+            cell = tk.Frame(self.thumbs_frame, bg=CARD, highlightbackground=LINE, highlightthickness=1)
+            cell.pack(side='left', padx=(0, 8), pady=4)
+            try:
+                if HAS_PIL:
+                    im = Image.open(path)
+                    im.thumbnail((88, 88))
+                    photo = ImageTk.PhotoImage(im)
+                else:
+                    photo = tk.PhotoImage(file=path)
+                lbl = tk.Label(cell, image=photo, bg=CARD, cursor='hand2')
+                lbl.image = photo
+                self._thumbs.append(photo)
+                lbl.pack(padx=6, pady=6)
+                lbl.bind('<Button-1>', lambda e, n=name: self.show_image(n))
+            except Exception:
+                lbl = tk.Label(cell, text='无法预览', bg=CARD, fg=SUB, width=10, height=5)
+                lbl.pack(padx=6, pady=6)
+            RoundedButton(cell, '✕', lambda n=name: self.remove_image(n), width=28, height=22,
+                          radius=6, bg=SOFT, fg=WARN, font=(FONT, 9)).pack(side='bottom', pady=(0, 4))
+
+    def remove_image(self, name):
+        # 仅从当前待办移除引用；物理文件在保存时由孤儿回收统一清理，
+        # 这样取消编辑不会误删，也避免跨待办引用被误删。
+        self.images = [x for x in self.images if x != name]
+        self.refresh_thumbs()
+
+    def show_image(self, name):
+        path = os.path.join(IMAGES_DIR, name)
+        win = tk.Toplevel(self)
+        win.title('查看图片')
+        win.configure(bg=BG)
+        try:
+            if HAS_PIL:
+                im = Image.open(path)
+                im.thumbnail((760, 720))
+                photo = ImageTk.PhotoImage(im)
+                lbl = tk.Label(win, image=photo, bg=BG)
+                lbl.image = photo
+            else:
+                photo = tk.PhotoImage(file=path)
+                lbl = tk.Label(win, image=photo, bg=BG)
+                lbl.image = photo
+            lbl.pack(padx=12, pady=12)
+        except Exception as e:
+            tk.Label(win, text=f'无法打开图片：{e}', bg=BG, fg=INK).pack(padx=20, pady=20)
+
+    # -- 保存 / 删除 --
+    def save(self):
+        title = self.title_var.get().strip()
+        if not title:
+            messagebox.showwarning('提示', '请填写待办标题', parent=self)
+            return
+
+        def parse_field(text):
+            t = text.strip()
+            if not t:
+                return '', True
+            dt = parse_dt(t)
+            return (dt.strftime(FMT_SEC) if dt else None), bool(dt)
+
+        start, ok_start = parse_field(self.start_var.get())
+        due, ok_due = parse_field(self.due_var.get())
+        if not ok_start:
+            messagebox.showwarning('格式有误', '开始时间格式不正确，应为 2026-11-25 12:00:00（可点 📅 选择）', parent=self)
+            return
+        if not ok_due:
+            messagebox.showwarning('格式有误', '截止时间格式不正确，应为 2026-11-25 12:00:00（可点 📅 选择）', parent=self)
+            return
+
+        self.todo['title'] = title
+        self.todo['note'] = self.note.get('1.0', 'end').strip()
+        self.todo['start'] = start
+        self.todo['due'] = due
+        self.todo['priority'] = self.prio_var.get()
+        self.todo['images'] = self.images
+        self.todo['attachments'] = self.attachments
+        done = self.done_var.get()
+        self.todo['done'] = done
+        if done:
+            c_str, c_ok = parse_field(self.comp_var.get())
+            self.todo['completed_at'] = c_str if c_ok and c_str else datetime.now().strftime(FMT_SEC)
+        else:
+            self.todo['completed_at'] = None
+
+        if self.is_new:
+            self.todo['id'] = uuid.uuid4().hex
+            self.todo['created'] = datetime.now().strftime(FMT_SEC)
+            self.app.data['todos'].append(self.todo)
+        self._saved = True
+        self.app.save_and_refresh()
+        self.destroy()
+
+    def _on_close(self):
+        # 未保存就关闭：回滚本次会话新写入、但未被保留的图片，避免残留冗余
+        if not self._saved:
+            for name in self._added_new:
+                if name not in self.images:
+                    try:
+                        os.remove(os.path.join(IMAGES_DIR, name))
+                    except OSError:
+                        pass
+        self.destroy()
+
+    def delete_todo(self):
+        if messagebox.askyesno('删除待办', f'确定删除「{self.todo.get("title", "")}」吗？', parent=self):
+            self.app.data['todos'] = [t for t in self.app.data['todos'] if t.get('id') != self.todo.get('id')]
+            self.app.save_and_refresh()
+            self.destroy()
+
+
+# ---------------------------------------------------------------- 设置弹窗
+class SettingsDialog(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title('设置')
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(app)
+        try:
+            app.update_idletasks()
+            x = app.winfo_x() + (app.winfo_width() - 420) // 2
+            y = app.winfo_y() + (app.winfo_height() - 360) // 2
+            self.geometry(f'420x360+{max(0, x)}+{max(0, y)}')
+        except Exception:
+            self.geometry('420x360')
+
+        pad = tk.Frame(self, bg=BG)
+        pad.pack(fill='both', expand=True, padx=18, pady=18)
+
+        tk.Label(pad, text='设置', bg=BG, fg=INK,
+                 font=(FONT_TITLE, 18, 'bold')).pack(anchor='w')
+
+        tk.Label(pad, text='数据存放位置', bg=BG, fg=SUB,
+                 font=(FONT, 10)).pack(anchor='w', pady=(16, 4))
+        self.path_label = tk.Label(pad, text='', bg=CARD, fg=INK, justify='left',
+                                   wraplength=360, font=(FONT, 10), anchor='w')
+        self.path_label.pack(fill='x', ipady=8)
+        btns = tk.Frame(pad, bg=BG)
+        btns.pack(fill='x', pady=(10, 0))
+        RoundedButton(btns, '更改目录', self._choose_dir, width=100, height=32, radius=8,
+                      bg=CARD, fg=INK, font=(FONT, 10)).pack(side='left')
+        RoundedButton(btns, '恢复默认', self._reset_dir, width=100, height=32, radius=8,
+                      bg=CARD, fg=INK, font=(FONT, 10)).pack(side='left', padx=(10, 0))
+
+        tk.Label(pad, text='备份', bg=BG, fg=SUB,
+                 font=(FONT, 10)).pack(anchor='w', pady=(20, 4))
+        RoundedButton(pad, '导出备份（zip）', self._export, width=150, height=32, radius=8,
+                      bg=ACCENT, fg='white', bold=True, hover=ACCENT_H).pack(anchor='w')
+
+        tk.Label(pad, text='数据包含待办记录与上传的图片；默认存放在程序同级目录。',
+                 bg=BG, fg=SUB, font=(FONT, 9), wraplength=360, justify='left').pack(anchor='w', pady=(18, 0))
+        self._refresh_path()
+
+    def _refresh_path(self):
+        custom = bool(_load_config().get('data_dir'))
+        tag = '自定义' if custom else '默认'
+        self.path_label.config(text=f'[{tag}]\n{DATA_DIR}')
+
+    def _reload(self):
+        self.app.data = load_data()
+        self.app.refresh()
+
+    def _choose_dir(self):
+        d = filedialog.askdirectory(title='选择数据存放目录', parent=self)
+        if not d:
+            return
+        if not _is_writable(d):
+            messagebox.showwarning('目录不可写', '所选目录没有写入权限，请换一个目录。', parent=self)
+            return
+        if not messagebox.askyesno('更改目录', f'现有待办与图片将迁移到：\n{d}\n确定继续？', parent=self):
+            return
+        try:
+            set_data_dir(d)
+            self._reload()
+            self._refresh_path()
+            messagebox.showinfo('完成', '数据已迁移到新目录。', parent=self)
+        except Exception as e:
+            messagebox.showerror('迁移失败', str(e), parent=self)
+
+    def _reset_dir(self):
+        if not messagebox.askyesno('恢复默认', '将数据目录恢复为程序同级目录并迁移现有数据？', parent=self):
+            return
+        try:
+            reset_data_dir()
+            self._reload()
+            self._refresh_path()
+            messagebox.showinfo('完成', '已恢复默认位置。', parent=self)
+        except Exception as e:
+            messagebox.showerror('操作失败', str(e), parent=self)
+
+    def _export(self):
+        path = filedialog.asksaveasfilename(title='导出备份', defaultextension='.zip',
+                                           filetypes=[('Zip 压缩包', '*.zip')], parent=self)
+        if not path:
+            return
+        try:
+            export_backup(path)
+            messagebox.showinfo('备份完成', f'已导出到：\n{path}', parent=self)
+        except Exception as e:
+            messagebox.showerror('备份失败', str(e), parent=self)
+
+
+# ---------------------------------------------------------------- 主窗口
+class TodoApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.data = load_data()
+        sweep_orphan_images(self.data)
+        self._card_refs = []
+        self.multi_mode = False
+        self.selected = set()
+        self.batch_bar = None
+        self._tray = None
+        self._reminded = set()
+
+        self.title('MyToDo · 轻量待办')
+        self.configure(bg=BG)
+        style = ttk.Style(self)
+        style.configure('Light.Vertical.TScrollbar', background=LINE, troughcolor=BG,
+                        bordercolor=BG, arrowcolor=SUB, width=10)
+        self.geometry('440x760')
+        self.minsize(380, 560)
+        if sys.platform == 'win32':
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('MyToDo.App')
+            except Exception:
+                pass
+        try:
+            png = resource_path('images/logo.png')
+            if os.path.exists(png):
+                self.iconphoto(True, tk.PhotoImage(file=png))
+            else:
+                ico = resource_path('images/logo.ico')
+                if os.path.exists(ico):
+                    self.iconbitmap(ico)
+        except Exception:
+            pass
+
+        self._bg_img = None
+        self._bg_canvas = tk.Canvas(self, highlightthickness=0, bg=BG)
+        self._bg_canvas.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self._bg_canvas.bind('<Configure>', self._paint_bg)
+
+        self._build_header()
+        self._build_toolbar()
+        self._build_list()
+        self.refresh()
+
+        self.bind('<Control-n>', lambda e: self.new_todo())
+        self.bind('<Control-N>', lambda e: self.new_todo())
+        self.bind('<Delete>', self._on_delete_key)
+        self.bind('<Escape>', self._on_escape)
+        self.protocol('WM_DELETE_WINDOW', self._on_close)
+        self._setup_tray()
+        self.after(300, self._startup_reminder)
+        self.after(60000, self._reminder_tick)
+
+    def _paint_bg(self, e=None):
+        w = self._bg_canvas.winfo_width()
+        h = self._bg_canvas.winfo_height()
+        if w <= 1 or h <= 1 or not HAS_PIL:
+            return
+        img = _round_gradient(w, h, 0, '#ECECF1', '#F7F7FA')
+        self._bg_img = ImageTk.PhotoImage(img)
+        self._bg_canvas.delete('all')
+        self._bg_canvas.create_image(0, 0, image=self._bg_img, anchor='nw')
+
+    def _build_header(self):
+        head = tk.Frame(self, bg='#ECECF1')
+        head.pack(fill='x', padx=18, pady=(16, 4))
+        tk.Label(head, text='MyToDo', bg='#ECECF1', fg=INK,
+                 font=(FONT_TITLE, 22, 'bold')).pack(side='left')
+        RoundedButton(head, '新  建', self.new_todo, width=100, height=36,
+                      bg=ACCENT, fg='white', bold=True, hover=ACCENT_H).pack(side='right')
+
+    def _build_toolbar(self):
+        # 第一行：排序 + 筛选
+        bar1 = tk.Frame(self, bg='#ECECF1')
+        bar1.pack(fill='x', padx=18, pady=(8, 4))
+
+        tk.Label(bar1, text='排序', bg='#ECECF1', fg=SUB, font=(FONT, 10)).pack(side='left')
+        sort_map = {'due': '截止时间', 'start': '开始时间', 'created': '创建时间'}
+        self.sort_field = tk.StringVar(value=sort_map.get(self.data['sort'].get('field', 'due'), '截止时间'))
+        self.sort_drop = Dropdown(bar1, self.sort_field, list(sort_map.values()),
+                                  self._set_sort_field, width=112, font=(FONT_BODY, 10))
+        self.sort_drop.pack(side='left', padx=(4, 6))
+
+        self.sort_dir_btn = RoundedButton(bar1, '↑', self._toggle_dir, width=36, height=30, radius=8,
+                                          bg=CARD, fg=ACCENT, font=(FONT, 11, 'bold'))
+        self.sort_dir_btn.pack(side='left', padx=(0, 14))
+
+        tk.Label(bar1, text='筛选', bg='#ECECF1', fg=SUB, font=(FONT, 10)).pack(side='left')
+        filter_map = {'all': '全部', 'active': '进行中', 'done': '已完成'}
+        self.filter_var = tk.StringVar(value=filter_map.get(self.data.get('filter', 'all'), '全部'))
+        self.filter_drop = Dropdown(bar1, self.filter_var, list(filter_map.values()),
+                                    self._set_filter, width=96, font=(FONT_BODY, 10))
+        self.filter_drop.pack(side='left', padx=(4, 0))
+
+        # 第二行：搜索（左）+ 管理（右）
+        bar2 = tk.Frame(self, bg='#ECECF1')
+        bar2.pack(fill='x', padx=18, pady=(0, 6))
+
+        self.settings_btn = RoundedButton(bar2, '⚙ 设置', self._open_settings, width=84, height=30,
+                                          radius=8, bg=CARD, fg=INK, font=(FONT, 10))
+        self.settings_btn.pack(side='right', padx=(0, 10))
+        self.manage_btn = RoundedButton(bar2, '管理', self._toggle_multi, width=70, height=30,
+                                       radius=8, bg=CARD, fg=INK, font=(FONT, 10))
+        self.manage_btn.pack(side='right')
+
+        tk.Label(bar2, text='搜索', bg='#ECECF1', fg=SUB, font=(FONT, 10)).pack(side='left')
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add('write', lambda *a: self.refresh())
+        self.search_box = RoundedEntry(bar2, width=210, height=30, textvariable=self.search_var,
+                                       font=(FONT, 10))
+        self.search_box.pack(side='left', padx=(4, 0))
+
+    def _set_sort_field(self, label):
+        m = {'截止时间': 'due', '开始时间': 'start', '创建时间': 'created'}
+        self.data['sort']['field'] = m.get(label, 'due')
+        self.save_and_refresh()
+
+    def _toggle_dir(self):
+        self.data['sort']['desc'] = not self.data['sort'].get('desc', False)
+        self.save_and_refresh()
+
+    def _set_filter(self, label):
+        m = {'全部': 'all', '进行中': 'active', '已完成': 'done'}
+        self.data['filter'] = m.get(label, 'all')
+        self.save_and_refresh()
+
+    # -- 批量管理 --
+    def _toggle_multi(self):
+        if self.multi_mode:
+            self._exit_multi()
+        else:
+            self._enter_multi()
+
+    def _enter_multi(self):
+        self.multi_mode = True
+        self.selected = set()
+        self.manage_btn._text = '退出'
+        self.manage_btn._draw(self.manage_btn._normal)
+        self._build_batch_bar()
+        self.refresh()
+
+    def _exit_multi(self):
+        self.multi_mode = False
+        self.selected = set()
+        self.manage_btn._text = '管理'
+        self.manage_btn._draw(self.manage_btn._normal)
+        if self.batch_bar:
+            self.batch_bar.destroy()
+            self.batch_bar = None
+        self.refresh()
+
+    def _build_batch_bar(self):
+        if self.batch_bar:
+            self.batch_bar.destroy()
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill='x', padx=18, pady=(0, 4))
+        self.batch_label = tk.Label(bar, text='已选 0 项', bg=BG, fg=SUB, font=(FONT, 10))
+        self.batch_label.pack(side='left')
+        RoundedButton(bar, '删除所选', self._batch_delete, width=90, height=30, radius=8,
+                      bg=WARN, fg='white', bold=True, hover='#B02A30').pack(side='right')
+        self.batch_bar = bar
+
+    def _refresh_batch_label(self):
+        if self.batch_label:
+            self.batch_label.config(text=f'已选 {len(self.selected)} 项')
+
+    def _toggle_select(self, todo, value):
+        if value:
+            self.selected.add(todo['id'])
+        else:
+            self.selected.discard(todo['id'])
+        self._refresh_batch_label()
+
+    def _batch_delete(self):
+        if not self.selected:
+            messagebox.showinfo('提示', '还没有勾选任何待办')
+            return
+        if messagebox.askyesno('批量删除', f'确定删除选中的 {len(self.selected)} 项待办吗？'):
+            self.data['todos'] = [t for t in self.data['todos'] if t['id'] not in self.selected]
+            self.selected = set()
+            self.save_and_refresh()
+
+    def _on_card_del(self, e, todo):
+        self._delete_one(todo)
+        return 'break'
+
+    def _delete_one(self, todo):
+        if messagebox.askyesno('删除待办', f'确定删除「{todo.get("title", "")}」吗？'):
+            self.data['todos'] = [t for t in self.data['todos'] if t['id'] != todo['id']]
+            self.selected.discard(todo['id'])
+            self.save_and_refresh()
+
+    def _build_list(self):
+        stat = tk.Frame(self, bg=BG)
+        stat.pack(fill='x', padx=18, pady=(0, 2))
+        self.stat_var = tk.StringVar()
+        tk.Label(stat, textvariable=self.stat_var, bg=BG, fg=SUB,
+                 font=(FONT, 9)).pack(side='left')
+
+        wrap = tk.Frame(self, bg=BG)
+        wrap.pack(fill='both', expand=True, padx=12, pady=(4, 8))
+        self.canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
+        self._list_bg_img = None
+        vsb = ttk.Scrollbar(wrap, orient='vertical', command=self.canvas.yview,
+                            style='Light.Vertical.TScrollbar')
+        self.canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side='right', fill='y')
+        self.canvas.pack(side='left', fill='both', expand=True)
+        self.inner = tk.Frame(self.canvas, bg=BG)
+        self._win = self.canvas.create_window((0, 0), window=self.inner, anchor='nw')
+        self.inner.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
+        self.canvas.bind('<Configure>', self._paint_list_bg)
+        self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfig(self._win, width=e.width))
+        self.canvas.bind('<Enter>', lambda e: self.canvas.bind_all('<MouseWheel>', self._wheel))
+        self.canvas.bind('<Leave>', lambda e: self.canvas.unbind_all('<MouseWheel>'))
+
+    def _paint_list_bg(self, e=None):
+        c = self.canvas
+        w, h = c.winfo_width(), c.winfo_height()
+        if w <= 1 or h <= 1 or not HAS_PIL:
+            return
+        img = _round_gradient(w, h, 0, '#ECECF1', '#F7F7FA')
+        self._list_bg_img = ImageTk.PhotoImage(img)
+        c.delete('bg')
+        c.create_image(0, 0, image=self._list_bg_img, anchor='nw', tags='bg')
+        c.tag_lower('bg')
+
+    def _wheel(self, e):
+        self.canvas.yview_scroll(int(-e.delta / 120), 'units')
+
+    def save_and_refresh(self):
+        save_data(self.data)
+        sweep_orphan_images(self.data)
+        self.refresh()
+
+    def _visible(self):
+        todos = list(self.data['todos'])
+        f = self.data.get('filter', 'all')
+        if f == 'active':
+            todos = [t for t in todos if not t.get('done')]
+        elif f == 'done':
+            todos = [t for t in todos if t.get('done')]
+        q = self.search_var.get().strip().lower()
+        if q:
+            todos = [t for t in todos if self._match_query(t, q)]
+        return todos
+
+    def _match_query(self, t, q):
+        if q in t.get('title', '').lower():
+            return True
+        if q in t.get('note', '').lower():
+            return True
+        for a in t.get('attachments', []) or []:
+            name = os.path.basename(a.get('path', '').rstrip('\\/')).lower()
+            if q in name:
+                return True
+        return False
+
+    def _sorted(self, todos):
+        field = self.data['sort'].get('field', 'due')
+        desc = self.data['sort'].get('desc', False)
+
+        def inner(group):
+            with_t = [t for t in group if parse_dt(t.get(field))]
+            without_t = [t for t in group if not parse_dt(t.get(field))]
+            with_t.sort(key=lambda t: parse_dt(t.get(field)), reverse=desc)
+            without_t.sort(key=lambda t: parse_dt(t.get('created')) or datetime.min, reverse=desc)
+            return with_t + without_t
+
+        active = [t for t in todos if not t.get('done')]
+        done = [t for t in todos if t.get('done')]
+        return inner(active) + inner(done)
+
+    def _update_stats(self):
+        all_t = self.data.get('todos', [])
+        total = len(all_t)
+        done = sum(1 for t in all_t if t.get('done'))
+        now = datetime.now()
+        overdue = sum(1 for t in all_t
+                      if not t.get('done') and (parse_dt(t.get('due')) or datetime.max) < now)
+        self.stat_var.set(f'共 {total} 项 · 已完成 {done} · 逾期 {overdue}')
+
+    def refresh(self):
+        self.sort_dir_btn._normal = CARD
+        self.sort_dir_btn._fg = ACCENT
+        self.sort_dir_btn._draw(CARD)
+        self.sort_dir_btn._text = '↓' if self.data['sort'].get('desc') else '↑'
+        self.sort_dir_btn._draw(CARD)
+        self._update_stats()
+        for w in self.inner.winfo_children():
+            w.destroy()
+        self._card_refs = []
+
+        todos = self._sorted(self._visible())
+        if not todos:
+            empty = tk.Frame(self.inner, bg=BG)
+            empty.pack(fill='x', pady=60)
+            tk.Label(empty, text='✦', bg=BG, fg=SUB, font=(FONT, 24)).pack()
+            hint = ('暂无待办，点右上角「＋ 新建」开始吧' if not self.data.get('todos')
+                    else '没有符合当前筛选或搜索的待办')
+            tk.Label(empty, text=hint, bg=BG, fg=SUB, font=(FONT, 11)).pack(pady=8)
+            return
+
+        now = datetime.now()
+        for todo in todos:
+            self._render_card(todo, now)
+        self.update_idletasks()
+        for card in [w for w in self.inner.winfo_children() if isinstance(w, RoundedCard)]:
+            card.fit()
+
+    def _render_card(self, todo, now):
+        done = bool(todo.get('done'))
+        open_cb = None if self.multi_mode else (lambda t=todo: self.open_editor(t))
+        card = RoundedCard(self.inner, on_click=open_cb)
+        card.pack(fill='x', padx=6, pady=7)
+
+        body = card.content
+        # 左侧色条
+        bar_color = ACCENT if done else PRIORITY.get(todo.get('priority', 'normal'), PRIORITY['normal'])[1]
+        tk.Frame(body, width=4, bg=bar_color).pack(side='left', fill='y', padx=(0, 8))
+
+        col = tk.Frame(body, bg=CARD)
+        col.pack(side='left', fill='x', expand=True, pady=9)
+
+        top = tk.Frame(col, bg=CARD)
+        top.pack(fill='x')
+        if self.multi_mode:
+            RoundedCheck(top, value=todo['id'] in self.selected,
+                         command=lambda v, t=todo: self._toggle_select(t, v)).pack(side='left')
+        else:
+            RoundedCheck(top, value=done,
+                         command=lambda v, t=todo: self._toggle_done(t, v)).pack(side='left')
+        title_lbl = tk.Label(top, text=todo.get('title', '(无标题)'), bg=CARD,
+                             fg=SUB if done else INK, anchor='w',
+                             cursor='arrow' if self.multi_mode else 'hand2',
+                             font=(FONT_TITLE, 12, 'bold' if not done else 'normal'))
+        if done:
+            title_lbl.config(font=(FONT_BODY, 11, 'overstrike'))
+        title_lbl.pack(side='left', padx=(8, 0))
+        if done and todo.get('completed_at'):
+            tk.Label(top, text='✔ ' + todo['completed_at'][5:16], bg=CARD, fg=ACCENT,
+                     font=(FONT, 9)).pack(side='left', padx=(8, 0))
+        if not self.multi_mode:
+            title_lbl.bind('<Button-1>', lambda e, t=todo: self.open_editor(t))
+
+        # 悬浮出现的单删按钮（普通模式）
+        if not self.multi_mode:
+            del_lbl = tk.Label(top, text='✕', bg=CARD, fg=CARD, cursor='hand2',
+                               font=(FONT, 11, 'bold'), padx=6)
+            del_lbl.pack(side='right')
+            del_lbl.bind('<Button-1>', lambda e, t=todo: self._on_card_del(e, t))
+            for w in (card, card.content, col, top, title_lbl):
+                w.bind('<Enter>', lambda e, b=del_lbl: b.config(fg=WARN))
+                w.bind('<Leave>', lambda e, b=del_lbl: b.config(fg=CARD))
+
+        meta = tk.Frame(col, bg=CARD)
+        meta.pack(fill='x', pady=(4, 0))
+        start = parse_dt(todo.get('start'))
+        due = parse_dt(todo.get('due'))
+        if start:
+            tk.Label(meta, text='开始 ' + fmt_short(start), bg=CARD, fg=SUB,
+                     font=(FONT, 9)).pack(side='left', padx=(0, 10))
+        if due:
+            overdue = (not done) and due < now
+            color = WARN if overdue else SUB
+            tk.Label(meta, text='截止 ' + fmt_short(due) + (' · 已逾期' if overdue else ''),
+                     bg=CARD, fg=color, font=(FONT, 9)).pack(side='left', padx=(0, 10))
+        pr = todo.get('priority', 'normal')
+        p_label, p_color = PRIORITY.get(pr, PRIORITY['normal'])
+        tk.Label(meta, text=p_label + '优先级', bg=CARD, fg=p_color,
+                 font=(FONT, 9, 'bold')).pack(side='left', padx=(0, 10))
+
+        note = todo.get('note', '')
+        if note:
+            preview = note if len(note) <= 40 else note[:40] + '…'
+            nlbl = tk.Label(col, text=preview, bg=CARD, fg=SUB, anchor='w',
+                            font=(FONT, 9), wraplength=360, justify='left')
+            nlbl.pack(fill='x', pady=(4, 0))
+            if not self.multi_mode:
+                nlbl.bind('<Button-1>', lambda e, t=todo: self.open_editor(t))
+
+        imgs = todo.get('images', [])
+        if imgs and HAS_PIL:
+            row = tk.Frame(col, bg=CARD)
+            row.pack(fill='x', pady=(6, 0))
+            for name in imgs[:4]:
+                path = os.path.join(IMAGES_DIR, name)
+                try:
+                    im = Image.open(path)
+                    im.thumbnail((56, 56))
+                    photo = ImageTk.PhotoImage(im)
+                    il = tk.Label(row, image=photo, bg=CARD, cursor='hand2')
+                    il.image = photo
+                    self._card_refs.append(photo)
+                    il.pack(side='left', padx=(0, 6))
+                    il.bind('<Button-1>', lambda e, n=name: self._quick_view(n))
+                except Exception:
+                    pass
+
+    def _quick_view(self, name):
+        win = tk.Toplevel(self)
+        win.title('查看图片')
+        win.configure(bg=BG)
+        try:
+            im = Image.open(os.path.join(IMAGES_DIR, name))
+            im.thumbnail((760, 720))
+            photo = ImageTk.PhotoImage(im)
+            lbl = tk.Label(win, image=photo, bg=BG)
+            lbl.image = photo
+            lbl.pack(padx=12, pady=12)
+        except Exception as e:
+            tk.Label(win, text=f'无法打开图片：{e}', bg=BG, fg=INK).pack(padx=20, pady=20)
+
+    def _toggle_done(self, todo, value):
+        todo['done'] = value
+        if value:
+            todo['completed_at'] = datetime.now().strftime(FMT_SEC)
+        else:
+            todo['completed_at'] = None
+        self.save_and_refresh()
+
+    def _open_settings(self):
+        SettingsDialog(self)
+
+    def _on_delete_key(self, _e):
+        if self.multi_mode:
+            self._batch_delete()
+
+    def _on_escape(self, _e):
+        if self.multi_mode:
+            self._exit_multi()
+
+    def _startup_reminder(self):
+        now = datetime.now()
+        today = now.date()
+        due_today, overdue = [], []
+        for t in self.data.get('todos', []):
+            if t.get('done'):
+                continue
+            dt = parse_dt(t.get('due'))
+            if not dt:
+                continue
+            if dt.date() < today:
+                overdue.append(t)
+            elif dt.date() == today:
+                due_today.append(t)
+        if not overdue and not due_today:
+            return
+        lines = []
+        if overdue:
+            names = '、'.join(t.get('title', '(无标题)') for t in overdue[:5])
+            lines.append(f'已逾期 {len(overdue)} 项：{names}')
+        if due_today:
+            names = '、'.join(t.get('title', '(无标题)') for t in due_today[:5])
+            lines.append(f'今日到期 {len(due_today)} 项：{names}')
+        messagebox.showinfo('待办提醒', '\n'.join(lines), parent=self)
+
+    # ---- 临期定时提醒 ----
+    DUE_SOON_MIN = 30  # 临期阈值（分钟）
+
+    def _reminder_tick(self):
+        now = datetime.now()
+        soon, overdue = [], []
+        for t in self.data.get('todos', []):
+            if t.get('done'):
+                continue
+            dt = parse_dt(t.get('due'))
+            if not dt:
+                continue
+            key = t.get('id')
+            if key in self._reminded:
+                continue
+            if dt < now:
+                overdue.append(t)
+                self._reminded.add(key)
+            elif (dt - now) <= timedelta(minutes=self.DUE_SOON_MIN):
+                soon.append(t)
+                self._reminded.add(key)
+        if soon or overdue:
+            lines = []
+            if overdue:
+                lines.append('已逾期：' + '、'.join(x.get('title', '(无标题)') for x in overdue[:5]))
+            if soon:
+                lines.append(f'{self.DUE_SOON_MIN} 分钟内到期：' +
+                             '、'.join(x.get('title', '(无标题)') for x in soon[:5]))
+            try:
+                messagebox.showwarning('待办提醒', '\n'.join(lines), parent=self)
+            except Exception:
+                pass
+        self.after(60000, self._reminder_tick)
+
+    # ---- 系统托盘 ----
+    def _setup_tray(self):
+        if not HAS_TRAY:
+            return
+        try:
+            icon_path = resource_path('images/logo.png')
+            if os.path.exists(icon_path):
+                image = Image.open(icon_path)
+            else:
+                image = Image.new('RGBA', (64, 64), (0, 113, 227, 255))
+            menu = pystray.Menu(
+                pystray.MenuItem('显示主窗口', self._tray_show, default=True),
+                pystray.MenuItem('退出 MyToDo', self._tray_quit),
+            )
+            self._tray = pystray.Icon('MyToDo', image, 'MyToDo', menu)
+            self._tray.run_detached()
+        except Exception:
+            self._tray = None
+
+    def _tray_show(self, *_):
+        self.after(0, self._show_window)
+
+    def _show_window(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+
+    def _on_close(self):
+        if self._tray is not None:
+            self.withdraw()
+        else:
+            self._real_quit()
+
+    def _tray_quit(self, *_):
+        self.after(0, self._real_quit)
+
+    def _real_quit(self):
+        try:
+            if self._tray is not None:
+                self._tray.stop()
+        except Exception:
+            pass
+        self.destroy()
+
+    def new_todo(self):
+        todo = {'title': '', 'note': '', 'start': '', 'due': '', 'priority': 'normal',
+                'images': [], 'done': False, 'created': '', 'completed_at': None}
+        TodoEditor(self, self, todo, is_new=True)
+
+    def open_editor(self, todo):
+        TodoEditor(self, self, todo, is_new=False)
+
+
+def main():
+    app = TodoApp()
+    app.mainloop()
+
+if __name__ == '__main__':
+    main()
