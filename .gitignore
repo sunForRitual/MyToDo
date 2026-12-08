@@ -19,3 +19,6 @@ images/[!logo]*
 # 系统文件
 Thumbs.db
 .DS_Store
+
+# 本地工具与临时数据
+.workbuddy/

@@ -5,7 +5,7 @@ a = Analysis(
     ['mytodo.py'],
     pathex=[],
     binaries=[],
-    datas=[('fonts/SpaceGrotesk.ttf', 'fonts'), ('fonts/IBMPlexSans.ttf', 'fonts'), ('images/logo.png', 'images')],
+    datas=[('fonts/SpaceGrotesk.ttf', 'fonts'), ('fonts/IBMPlexSans.ttf', 'fonts'), ('images/logo.png', 'images'), ('最大化.png', '.')],
     hiddenimports=['pystray._win32', 'six.moves.queue'],
     hookspath=[],
     hooksconfig={},
