@@ -10,6 +10,7 @@ import uuid
 import copy
 import shutil
 import calendar
+import collections
 import ctypes
 import subprocess
 import zipfile
@@ -215,6 +216,7 @@ SOFT     = '#F5F5F7'   # 次级按钮底
 WARN     = '#FF3B30'   # 苹果红
 CHK_LINE = '#D2D2D7'
 CARD_PAGE_SIZE = 40   # 列表每次渲染的卡片数量，避免数据量大时全量重建
+LIST_THUMB = 36       # 列表缩略图边长（与备注同行，不额外撑高卡片）
 
 DEFAULT_PRIORITIES = [
     {'id': 'high',   'label': '高',   'color': '#FF3B30'},
@@ -374,8 +376,28 @@ def _hex_rgb(h):
     h = h.lstrip('#')
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
+_GRAD_CACHE = collections.OrderedDict()
+_GRAD_CACHE_MAX = 48
+_FONT_CACHE = {}
+
+
+def cached_font(spec):
+    """复用 tkfont.Font 实例，避免每次绘制卡片重复向 Tcl 注册字体。"""
+    key = tuple(spec) if isinstance(spec, (tuple, list)) else spec
+    f = _FONT_CACHE.get(key)
+    if f is None:
+        f = tkfont.Font(font=spec)
+        _FONT_CACHE[key] = f
+    return f
+
+
 def _round_gradient(w, h, radius, top, bottom, outline=None):
     w = max(1, int(w)); h = max(1, int(h))
+    key = (w, h, radius, top, bottom, outline)
+    hit = _GRAD_CACHE.get(key)
+    if hit is not None:
+        _GRAD_CACHE.move_to_end(key)
+        return hit
     base = Image.new('RGBA', (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(base)
     tr, br = _hex_rgb(top), _hex_rgb(bottom)
@@ -390,7 +412,47 @@ def _round_gradient(w, h, radius, top, bottom, outline=None):
     if outline:
         d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius,
                             outline=_hex_rgb(outline) + (255,), width=1)
+    _GRAD_CACHE[key] = base
+    if len(_GRAD_CACHE) > _GRAD_CACHE_MAX:
+        _GRAD_CACHE.popitem(last=False)
     return base
+
+
+# ---------------------------------------------------------------- 缩略图缓存
+_THUMB_CACHE = collections.OrderedDict()
+_THUMB_CACHE_MAX = 100
+
+
+def thumb_image(name, size=(56, 56)):
+    """按「文件名 + mtime」缓存缩略图 PhotoImage；文件变化自动失效，容量超限淘汰最久未用。
+
+    只接受文件名，拒绝数据目录外的路径（图片名来自 JSON，需视为不可信输入）。
+    """
+    if not HAS_PIL:
+        return None
+    safe = os.path.basename(str(name))
+    if not safe:
+        return None
+    path = os.path.join(IMAGES_DIR, safe)
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return None
+    key = (safe, mtime, size)
+    hit = _THUMB_CACHE.get(key)
+    if hit is not None:
+        _THUMB_CACHE.move_to_end(key)
+        return hit
+    try:
+        im = Image.open(path)
+        im.thumbnail(size)
+        photo = ImageTk.PhotoImage(im)
+    except Exception:
+        return None
+    _THUMB_CACHE[key] = photo
+    if len(_THUMB_CACHE) > _THUMB_CACHE_MAX:
+        _THUMB_CACHE.popitem(last=False)
+    return photo
 
 # ---------------------------------------------------------------- 按需滚动容器
 # 全局滚动容器注册表：widget -> {cv, content, vsb}。Tk 的 bind 不会被子控件继承，
@@ -1909,12 +1971,9 @@ class TodoEditor(tk.Toplevel):
             cell = tk.Frame(self.thumbs_frame, bg=CARD, highlightbackground=LINE, highlightthickness=1)
             cell.pack(side='left', padx=(0, 8), pady=4)
             try:
-                if HAS_PIL:
-                    im = Image.open(path)
-                    im.thumbnail((88, 88))
-                    photo = ImageTk.PhotoImage(im)
-                else:
-                    photo = tk.PhotoImage(file=path)
+                photo = thumb_image(name, (88, 88)) if HAS_PIL else tk.PhotoImage(file=path)
+                if not photo:
+                    raise ValueError('empty thumbnail')
                 lbl = tk.Label(cell, image=photo, bg=CARD, cursor='hand2')
                 lbl.image = photo
                 self._thumbs.append(photo)
@@ -2499,20 +2558,23 @@ class TodoApp(tk.Tk):
             except Exception:
                 pass
         try:
-            png = resource_path('images/logo.png')
-            if os.path.exists(png):
-                self.iconphoto(True, tk.PhotoImage(file=png))
+            # 优先使用项目根目录 logo.ico（同时作为打包后的 exe 图标）
+            ico = resource_path('logo.ico')
+            if os.path.exists(ico):
+                self.iconbitmap(ico)
             else:
-                ico = resource_path('images/logo.ico')
-                if os.path.exists(ico):
-                    self.iconbitmap(ico)
+                png = resource_path('logo.png')
+                if os.path.exists(png):
+                    self.iconphoto(True, tk.PhotoImage(file=png))
         except Exception:
             pass
 
         self._bg_img = None
+        self._bg_paint_job = None
+        self._list_bg_paint_job = None
         self._bg_canvas = tk.Canvas(self, highlightthickness=0, bg=BG)
         self._bg_canvas.place(relx=0, rely=0, relwidth=1, relheight=1)
-        self._bg_canvas.bind('<Configure>', self._paint_bg)
+        self._bg_canvas.bind('<Configure>', self._schedule_bg_paint)
 
         self._build_header()
         self._build_toolbar()
@@ -2527,6 +2589,18 @@ class TodoApp(tk.Tk):
         self._setup_tray()
         self.after(300, self._startup_reminder)
         self.after(60000, self._reminder_tick)
+
+    def _schedule_bg_paint(self, _e=None):
+        # 拖动窗口时 Configure 连续触发，合并到一次重绘
+        if self._bg_paint_job is None:
+            self._bg_paint_job = self.after(50, self._do_paint_bg)
+
+    def _do_paint_bg(self):
+        self._bg_paint_job = None
+        try:
+            self._paint_bg()
+        except tk.TclError:
+            pass
 
     def _paint_bg(self, e=None):
         w = self._bg_canvas.winfo_width()
@@ -2649,8 +2723,9 @@ class TodoApp(tk.Tk):
         self.batch_bar = bar
 
     def _refresh_batch_label(self):
-        if self.batch_label:
-            self.batch_label.config(text=f'已选 {len(self.selected)} 项')
+        lbl = getattr(self, 'batch_label', None)
+        if lbl is not None:
+            lbl.config(text=f'已选 {len(self.selected)} 项')
 
     def _toggle_select(self, todo, value):
         if value:
@@ -2658,6 +2733,7 @@ class TodoApp(tk.Tk):
         else:
             self.selected.discard(todo['id'])
         self._refresh_batch_label()
+        self._vc_paint()
 
     def _batch_delete(self):
         if not self.selected:
@@ -2687,9 +2763,39 @@ class TodoApp(tk.Tk):
 
         wrap = tk.Frame(self, bg=BG)
         wrap.pack(fill='both', expand=True, padx=12, pady=(4, 8))
-        self.canvas, self.inner, _vsb = make_scroll(wrap)
+        # 虚拟化列表：单 Canvas 自绘可见卡片，不再为每张卡创建一整棵 widget 树
+        self.canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
+        self._list_vsb = ttk.Scrollbar(wrap, orient='vertical',
+                                       command=self.canvas.yview,
+                                       style='Light.Vertical.TScrollbar')
+        self._list_vsb.pack(side='right', fill='y')
+        self.canvas.pack(side='left', fill='both', expand=True)
+        self.canvas.configure(yscrollcommand=self._on_list_scroll)
+        _SCROLL_REG[self.canvas] = {'cv': self.canvas, 'content': self.canvas,
+                                    'vsb': self._list_vsb}
+        self.canvas.bind('<Button-1>', self._vc_click)
+        self.canvas.bind('<Motion>', self._vc_motion)
+        self.canvas.bind('<Leave>', self._vc_leave)
+        self.canvas.bind('<Configure>', self._on_list_configure, add='+')
+
         self._list_bg_img = None
-        self.canvas.bind('<Configure>', self._paint_list_bg, add='+')
+        self._vc_layouts = []
+        self._vc_hits = []
+        self._vc_total_h = 0
+        self._vc_hover_idx = -1
+        self._vc_hover_del = False
+        self._vc_suspend = False
+
+    def _schedule_list_bg_paint(self, _e=None):
+        if self._list_bg_paint_job is None:
+            self._list_bg_paint_job = self.after(50, self._do_paint_list_bg)
+
+    def _do_paint_list_bg(self):
+        self._list_bg_paint_job = None
+        try:
+            self._paint_list_bg()
+        except tk.TclError:
+            pass
 
     def _paint_list_bg(self, e=None):
         c = self.canvas
@@ -2701,6 +2807,323 @@ class TodoApp(tk.Tk):
         c.delete('bg')
         c.create_image(0, 0, image=self._list_bg_img, anchor='nw', tags='bg')
         c.tag_lower('bg')
+
+    # ---------------- 虚拟化列表：只绘制可见卡片 ----------------
+    def _on_list_scroll(self, *args):
+        self._list_vsb.set(*args)
+        if not self._vc_suspend:
+            self._vc_paint()
+
+    def _on_list_configure(self, _e=None):
+        self._schedule_list_bg_paint()
+        if self._vc_layouts and not self._vc_suspend:
+            self._vc_relayout()
+            self._vc_paint()
+
+    def _vc_relayout(self):
+        """只做尺寸测量与位置计算：不创建 widget、不解码图片。"""
+        todos = self._render_todos[:self._shown_count]
+        cw = self.canvas.winfo_width()
+        if cw <= 1:
+            cw = self.winfo_width() - 24
+        cw = max(320, cw)
+        font9 = cached_font((FONT, 9))
+        layouts = []
+        y = 0
+        for todo in todos:
+            # 标题按卡片实际宽度截断，并为完成时间、悬浮删除按钮预留空间
+            done = bool(todo.get('done'))
+            title_font = (cached_font((FONT_BODY, 11, 'overstrike')) if done
+                          else cached_font((FONT_TITLE, 12, 'bold')))
+            title = str(todo.get('title', '') or '(无标题)')
+            mark_w = 0
+            if done and todo.get('completed_at'):
+                mark_w = font9.measure('✔ ' + str(todo['completed_at'])[5:16]) + 8
+            reserve = 100 + mark_w
+            max_title_w = max(80, cw - reserve)
+            if title_font.measure(title) > max_title_w:
+                out = ''
+                for ch in title:
+                    if title_font.measure(out + ch + '…') > max_title_w:
+                        break
+                    out += ch
+                title = out + '…'
+            title_w = title_font.measure(title)
+
+            imgs = list(todo.get('images', []) or [])[:4]
+            thumb_w = len(imgs) * (LIST_THUMB + 6) if imgs else 0
+            note = ' '.join(md_to_plain(todo.get('note', '')).split())
+            if note:
+                # 缩略图与备注同行，备注可用宽度需为右侧缩略图让位
+                max_w = max(120, cw - 70 - thumb_w)
+                if font9.measure(note) > max_w:
+                    out = ''
+                    for ch in note:
+                        if font9.measure(out + ch + '…') > max_w:
+                            break
+                        out += ch
+                    note = out + '…'
+            tags = []
+            for tid in (todo.get('tags', []) or []):
+                t = tag_by_id(self.data.get('tags', []), tid)
+                if t:
+                    tags.append(t)
+
+            ay = y + 7 + 9          # 卡片上边距 + 内容上边距
+            top_y = ay + 9
+            meta_y = top_y + 26
+            cur = meta_y + 20
+            tag_y = note_y = img_y = None
+            if tags:
+                tag_y = cur
+                cur += 26
+            if note:
+                note_y = cur
+                cur += 20
+            if imgs:
+                # 有备注时缩略图放在备注行右侧，不再单独占一行；无备注时独占一行
+                img_y = note_y if note_y is not None else cur
+                if note_y is None:
+                    cur += LIST_THUMB + 6
+            col_h = cur - ay + 9
+            card_h = col_h + 18
+            slot_h = card_h + 14
+            layouts.append({'todo': todo, 'y': y, 'card_h': card_h,
+                            'col_h': col_h, 'top_y': top_y, 'meta_y': meta_y,
+                            'tag_y': tag_y, 'note_y': note_y, 'img_y': img_y,
+                            'thumb_w': thumb_w, 'title': title, 'title_w': title_w,
+                            'note': note, 'tags': tags, 'imgs': imgs})
+            y += slot_h
+
+        self._vc_layouts = layouts
+        more_h = 56 if self._shown_count < len(self._render_todos) else 8
+        self._vc_total_h = y + more_h
+        self.canvas.configure(scrollregion=(0, 0, cw,
+                                            max(self._vc_total_h,
+                                                self.canvas.winfo_height())))
+        need_bar = self._vc_total_h > self.canvas.winfo_height() + 2
+        if need_bar and not self._list_vsb.winfo_manager():
+            self._list_vsb.pack(side='right', fill='y')
+        elif not need_bar and self._list_vsb.winfo_manager():
+            self._list_vsb.pack_forget()
+
+    def _vc_paint(self, *_a):
+        c = self.canvas
+        try:
+            c.delete('card')
+        except tk.TclError:
+            return
+        self._vc_hits = []
+        w = c.winfo_width()
+        if w <= 1:
+            return
+        if not self._vc_layouts:
+            self._vc_draw_empty(w)
+            return
+        top, bottom = c.canvasy(0), c.canvasy(0) + c.winfo_height()
+        for idx, lay in enumerate(self._vc_layouts):
+            if lay['y'] + lay['card_h'] + 14 < top - 40 or lay['y'] > bottom + 40:
+                continue
+            self._vc_draw_card(idx, lay, w)
+        if self._shown_count < len(self._render_todos):
+            self._vc_draw_more(w)
+
+    def _vc_draw_empty(self, w):
+        c = self.canvas
+        cy = max(60, c.winfo_height() // 2 - 30)
+        c.create_text(w / 2, cy, text='✦', fill=SUB, font=(FONT, 24), tags='card')
+        hint = ('暂无待办，点右上角「＋ 新建」开始吧' if not self.data.get('todos')
+                else '没有符合当前筛选或搜索的待办')
+        c.create_text(w / 2, cy + 44, text=hint, fill=SUB,
+                      font=(FONT, 11), tags='card')
+
+    def _vc_draw_card(self, idx, lay, cw):
+        c = self.canvas
+        todo = lay['todo']
+        done = bool(todo.get('done'))
+        hover = (idx == self._vc_hover_idx)
+        cy = lay['y'] + 7
+        ch = lay['card_h']
+        cx, cwidth = 6, cw - 12
+        ay = cy + 9
+        tx = 30
+        font9 = cached_font((FONT, 9))
+
+        # 卡片阴影与白底
+        c.create_polygon(rrect_points(2, cy + 5, cwidth - 4, ch - 5, 14),
+                         smooth=True, fill='#D6D7DC' if hover else '#E6E7E8',
+                         outline='', tags='card')
+        c.create_polygon(rrect_points(cx, cy, cwidth - 2, ch - 2, 14),
+                         smooth=True, fill=CARD,
+                         outline='#D8DDE6' if hover else LINE, width=1, tags='card')
+
+        due_dt = parse_dt(todo.get('due'))
+        now = datetime.now()
+        overdue = (not done) and due_dt is not None and due_dt < now
+        if overdue:
+            bar_color = WARN
+        elif done:
+            bar_color = ACCENT
+        else:
+            bar_color = prio_by_id(self.data.get('priorities', DEFAULT_PRIORITIES),
+                                   todo.get('priority', 'normal')).get('color', ACCENT)
+        c.create_rectangle(18, ay, 22, ay + lay['col_h'],
+                           fill=bar_color, outline='', tags='card')
+
+        # 复选框
+        ty = lay['top_y']
+        checked = ((todo.get('id') in self.selected) if self.multi_mode else done)
+        if checked:
+            c.create_polygon(rrect_points(tx, ty, 20, 20, 5), smooth=True,
+                             fill=ACCENT, outline=ACCENT, tags='card')
+            c.create_line(tx + 5, ty + 10, tx + 8.5, ty + 14, tx + 15, ty + 6,
+                          fill='white', width=2, smooth=True, tags='card')
+        else:
+            c.create_polygon(rrect_points(tx + 0.5, ty + 0.5, 19, 19, 5), smooth=True,
+                             fill=CARD, outline=CHK_LINE, width=1, tags='card')
+        self._vc_hits.append((tx, ty, tx + 20, ty + 20, 'check', todo))
+
+        # 标题 / 完成时间 / 悬浮删除（标题已在 relayout 阶段按宽度截断）
+        title = lay['title']
+        title_font = (cached_font((FONT_BODY, 11, 'overstrike')) if done
+                      else cached_font((FONT_TITLE, 12, 'bold')))
+        c.create_text(tx + 28, ty, text=title, anchor='nw',
+                      fill=SUB if done else INK, font=title_font, tags='card')
+        self._vc_hits.append((tx + 28, ty, tx + 28 + lay['title_w'] + 8,
+                              ty + 20, 'open', todo))
+        if done and todo.get('completed_at'):
+            c.create_text(tx + 28 + lay['title_w'] + 8, ty + 2,
+                          text='✔ ' + todo['completed_at'][5:16], anchor='nw',
+                          fill=ACCENT, font=font9, tags='card')
+        if not self.multi_mode:
+            dx = cx + cwidth - 24
+            c.create_text(dx, ty, text='✕', anchor='nw',
+                          fill=WARN if (hover and self._vc_hover_del) else CARD,
+                          font=cached_font((FONT, 11, 'bold')), tags='card')
+            self._vc_hits.append((dx - 4, ty - 4, dx + 18, ty + 22, 'del', todo))
+
+        # 开始 / 截止 / 优先级
+        mx = tx
+        start = parse_dt(todo.get('start'))
+        if start:
+            s = '开始 ' + fmt_short(start)
+            c.create_text(mx, lay['meta_y'], text=s, anchor='nw',
+                          fill=SUB, font=font9, tags='card')
+            mx += font9.measure(s) + 10
+        if due_dt:
+            s = '截止 ' + fmt_short(due_dt) + (' · 已逾期' if overdue else '')
+            c.create_text(mx, lay['meta_y'], text=s, anchor='nw',
+                          fill=WARN if overdue else SUB, font=font9, tags='card')
+            mx += font9.measure(s) + 10
+        pr = prio_by_id(self.data.get('priorities', DEFAULT_PRIORITIES),
+                        todo.get('priority', 'normal'))
+        s = pr.get('label', '普通') + '优先级'
+        c.create_text(mx, lay['meta_y'], text=s, anchor='nw',
+                      fill=pr.get('color', ACCENT),
+                      font=cached_font((FONT, 9, 'bold')), tags='card')
+
+        # 标签胶囊
+        if lay['tag_y'] is not None:
+            mx = tx
+            for t in lay['tags']:
+                s = '◆ ' + t.get('label', '')
+                tw = font9.measure(s) + 22
+                c.create_polygon(rrect_points(mx, lay['tag_y'], tw, 22, 10),
+                                 smooth=True, fill=t.get('color', ACCENT), tags='card')
+                c.create_text(mx + tw / 2, lay['tag_y'] + 11, text=s,
+                              fill='white', font=font9, tags='card')
+                mx += tw + 8
+
+        # 备注（单行截断，右侧为缩略图预留空间）
+        if lay['note_y'] is not None:
+            c.create_text(tx, lay['note_y'], text=lay['note'], anchor='nw',
+                          fill=SUB, font=font9, tags='card')
+            right = cw - 20 - lay['thumb_w'] if lay['img_y'] is not None else cw - 20
+            self._vc_hits.append((tx, lay['note_y'], right,
+                                  lay['note_y'] + 16, 'open', todo))
+
+        # 缩略图：与备注同行时右对齐，命中缓存不再逐次解码
+        if lay['img_y'] is not None:
+            ix0 = cw - 20 - lay['thumb_w']
+            for i, name in enumerate(lay['imgs']):
+                photo = thumb_image(name, (LIST_THUMB, LIST_THUMB))
+                if not photo:
+                    continue
+                ix = ix0 + i * (LIST_THUMB + 6)
+                c.create_image(ix, lay['img_y'], image=photo, anchor='nw', tags='card')
+                self._vc_hits.append((ix, lay['img_y'], ix + LIST_THUMB,
+                                      lay['img_y'] + LIST_THUMB, 'img', name))
+
+        # 整卡兜底命中区（最后添加，保证前面的具体控件优先）
+        self._vc_hits.append((cx, cy, cx + cwidth, cy + ch, 'open', todo))
+
+    def _vc_draw_more(self, w):
+        c = self.canvas
+        remaining = len(self._render_todos) - self._shown_count
+        text = f'显示更多（还有 {remaining} 项）'
+        font = cached_font((FONT, 10))
+        tw = font.measure(text) + 32
+        x, y = (w - tw) / 2, self._vc_total_h - 48
+        c.create_polygon(rrect_points(x, y, tw, 32, 8), smooth=True,
+                         fill=CARD, outline=ACCENT, tags='card')
+        c.create_text(w / 2, y + 16, text=text, fill=ACCENT, font=font, tags='card')
+        self._vc_hits.append((x, y, x + tw, y + 32, 'more', None))
+
+    def _vc_motion(self, e):
+        x, y = self.canvas.canvasx(e.x), self.canvas.canvasy(e.y)
+        idx = -1
+        for i, lay in enumerate(self._vc_layouts):
+            if lay['y'] <= y <= lay['y'] + lay['card_h'] + 14:
+                idx = i
+                break
+        del_hover = False
+        interactive = False
+        if idx >= 0:
+            for x1, y1, x2, y2, kind, _payload in self._vc_hits:
+                if not (x1 <= x <= x2 and y1 <= y <= y2):
+                    continue
+                interactive = True
+                if kind == 'del':
+                    del_hover = True
+        want_cursor = 'hand2' if interactive else ''
+        if self.canvas.cget('cursor') != want_cursor:
+            self.canvas.configure(cursor=want_cursor)
+        if idx != self._vc_hover_idx or del_hover != self._vc_hover_del:
+            self._vc_hover_idx, self._vc_hover_del = idx, del_hover
+            self._vc_paint()
+
+    def _vc_leave(self, _e=None):
+        if self.canvas.cget('cursor'):
+            self.canvas.configure(cursor='')
+        if self._vc_hover_idx != -1 or self._vc_hover_del:
+            self._vc_hover_idx, self._vc_hover_del = -1, False
+            self._vc_paint()
+
+    def _vc_click(self, e):
+        x, y = self.canvas.canvasx(e.x), self.canvas.canvasy(e.y)
+        for x1, y1, x2, y2, kind, payload in self._vc_hits:
+            if not (x1 <= x <= x2 and y1 <= y <= y2):
+                continue
+            if kind == 'check':
+                if self.multi_mode:
+                    self._toggle_select(payload, payload.get('id') not in self.selected)
+                else:
+                    self._toggle_done(payload, not bool(payload.get('done')))
+                return 'break'
+            if kind == 'open':
+                if not self.multi_mode:
+                    self.open_editor(payload)
+                return 'break'
+            if kind == 'del':
+                self._on_card_del(e, payload)
+                return 'break'
+            if kind == 'img':
+                self._quick_view(payload)
+                return 'break'
+            if kind == 'more':
+                self._show_more_cards()
+                return 'break'
+        return None
 
     def save_and_refresh(self):
         # 孤儿图片统一在启动时与退出时清理，避免每次保存都全盘扫描目录
@@ -2780,180 +3203,25 @@ class TodoApp(tk.Tk):
         self.sort_dir_btn._text = '↓' if self.data['sort'].get('desc') else '↑'
         self.sort_dir_btn._draw(CARD)
         self._update_stats()
-        for w in self.inner.winfo_children():
-            w.destroy()
         self._card_refs = []
 
-        todos = self._sorted(self._visible())
-        self._render_todos = todos
-        self._shown_count = 0
-        self._more_btn = None
-        if not todos:
-            empty = tk.Frame(self.inner, bg=BG)
-            empty.pack(fill='x', pady=60)
-            tk.Label(empty, text='✦', bg=BG, fg=SUB, font=(FONT, 24)).pack()
-            hint = ('暂无待办，点右上角「＋ 新建」开始吧' if not self.data.get('todos')
-                    else '没有符合当前筛选或搜索的待办')
-            tk.Label(empty, text=hint, bg=BG, fg=SUB, font=(FONT, 11)).pack(pady=8)
-            return
-
-        self._append_cards(min(CARD_PAGE_SIZE, len(todos)), datetime.now())
-        self._update_more_btn()
-
-    def _append_cards(self, count, now):
-        batch = self._render_todos[self._shown_count:self._shown_count + count]
-        if not batch:
-            return
-        for todo in batch:
-            self._render_card(todo, now)
-        self._shown_count += len(batch)
-        self.update_idletasks()
-        for card in [w for w in self.inner.winfo_children() if isinstance(w, RoundedCard)]:
-            card.fit()
+        self._render_todos = self._sorted(self._visible())
+        self._shown_count = min(CARD_PAGE_SIZE, len(self._render_todos))
+        self._vc_hover_idx, self._vc_hover_del = -1, False
+        self._vc_suspend = True
+        try:
+            self._vc_relayout()
+        finally:
+            self._vc_suspend = False
+        self._vc_paint()
 
     def _show_more_cards(self):
-        self._append_cards(CARD_PAGE_SIZE, datetime.now())
-        self._update_more_btn()
+        self._shown_count = min(len(self._render_todos),
+                                self._shown_count + CARD_PAGE_SIZE)
+        self._vc_relayout()
+        self._vc_paint()
 
-    def _update_more_btn(self):
-        if getattr(self, '_more_btn', None) is not None:
-            try:
-                self._more_btn.destroy()
-            except Exception:
-                pass
-            self._more_btn = None
-        remaining = len(self._render_todos) - self._shown_count
-        if remaining > 0:
-            self._more_btn = RoundedButton(
-                self.inner, f'显示更多（还有 {remaining} 项）', self._show_more_cards,
-                width=180, height=32, radius=8, bg=CARD, fg=ACCENT, font=(FONT, 10))
-            self._more_btn.pack(pady=(2, 12))
-
-    def _render_card(self, todo, now):
-        done = bool(todo.get('done'))
-        open_cb = None if self.multi_mode else (lambda t=todo: self.open_editor(t))
-        card = RoundedCard(self.inner, on_click=open_cb)
-        card.pack(fill='x', padx=6, pady=7)
-
-        body = card.content
-        due_dt = parse_dt(todo.get('due'))
-        overdue = (not done) and due_dt is not None and due_dt < now
-        # 左侧色条：逾期项统一用警示红，优先级色让位
-        if overdue:
-            bar_color = WARN
-        elif done:
-            bar_color = ACCENT
-        else:
-            bar_color = prio_by_id(self.data.get('priorities', DEFAULT_PRIORITIES),
-                                   todo.get('priority', 'normal')).get('color', ACCENT)
-        tk.Frame(body, width=4, bg=bar_color).pack(side='left', fill='y', padx=(0, 8))
-
-        col = tk.Frame(body, bg=CARD)
-        col.pack(side='left', fill='x', expand=True, pady=9)
-
-        top = tk.Frame(col, bg=CARD)
-        top.pack(fill='x')
-        if self.multi_mode:
-            RoundedCheck(top, value=todo['id'] in self.selected,
-                         command=lambda v, t=todo: self._toggle_select(t, v)).pack(side='left')
-        else:
-            RoundedCheck(top, value=done,
-                         command=lambda v, t=todo: self._toggle_done(t, v)).pack(side='left')
-        title_lbl = tk.Label(top, text=todo.get('title', '(无标题)'), bg=CARD,
-                             fg=SUB if done else INK, anchor='w',
-                             cursor='arrow' if self.multi_mode else 'hand2',
-                             font=(FONT_TITLE, 12, 'bold' if not done else 'normal'))
-        if done:
-            title_lbl.config(font=(FONT_BODY, 11, 'overstrike'))
-        title_lbl.pack(side='left', padx=(8, 0))
-        if done and todo.get('completed_at'):
-            tk.Label(top, text='✔ ' + todo['completed_at'][5:16], bg=CARD, fg=ACCENT,
-                     font=(FONT, 9)).pack(side='left', padx=(8, 0))
-        if not self.multi_mode:
-            title_lbl.bind('<Button-1>', lambda e, t=todo: self.open_editor(t))
-
-        # 悬浮出现的单删按钮（普通模式）
-        if not self.multi_mode:
-            del_lbl = tk.Label(top, text='✕', bg=CARD, fg=CARD, cursor='hand2',
-                               font=(FONT, 11, 'bold'), padx=6)
-            del_lbl.pack(side='right')
-            del_lbl.bind('<Button-1>', lambda e, t=todo: self._on_card_del(e, t))
-            for w in (card, card.content, col, top, title_lbl):
-                w.bind('<Enter>', lambda e, b=del_lbl: b.config(fg=WARN))
-                w.bind('<Leave>', lambda e, b=del_lbl: b.config(fg=CARD))
-
-        meta = tk.Frame(col, bg=CARD)
-        meta.pack(fill='x', pady=(4, 0))
-        start = parse_dt(todo.get('start'))
-        due = parse_dt(todo.get('due'))
-        if start:
-            tk.Label(meta, text='开始 ' + fmt_short(start), bg=CARD, fg=SUB,
-                     font=(FONT, 9)).pack(side='left', padx=(0, 10))
-        if due:
-            overdue = (not done) and due < now
-            color = WARN if overdue else SUB
-            tk.Label(meta, text='截止 ' + fmt_short(due) + (' · 已逾期' if overdue else ''),
-                     bg=CARD, fg=color, font=(FONT, 9)).pack(side='left', padx=(0, 10))
-        pr = prio_by_id(self.data.get('priorities', DEFAULT_PRIORITIES),
-                        todo.get('priority', 'normal'))
-        tk.Label(meta, text=pr.get('label', '普通') + '优先级', bg=CARD, fg=pr.get('color', ACCENT),
-                 font=(FONT, 9, 'bold')).pack(side='left', padx=(0, 10))
-
-        tag_ids = todo.get('tags', []) or []
-        if tag_ids:
-            tag_row = tk.Frame(col, bg=CARD)
-            tag_row.pack(fill='x', pady=(4, 0))
-            tag_font = tkfont.Font(font=(FONT, 9))
-            for tid in tag_ids:
-                t = tag_by_id(self.data.get('tags', []), tid)
-                if not t:
-                    continue
-                label, color = t.get('label', ''), t.get('color', ACCENT)
-                text = '◆ ' + label
-                cw, ch = tag_font.measure(text) + 22, 22
-                cap = tk.Canvas(tag_row, width=cw, height=ch, bg=CARD, highlightthickness=0)
-                draw_rrect(cap, 1, 1, cw - 2, ch - 2, 10, fill=color)
-                cap.create_text(cw / 2, ch / 2, text=text, fill='white', font=(FONT, 9))
-                cap.pack(side='left', padx=(0, 8))
-
-        note = ' '.join(md_to_plain(todo.get('note', '')).split())
-        if note:
-            note_font = tkfont.Font(font=(FONT, 9))
-            # 按列表实际宽度截断，窗口拉宽后不再固定 360px
-            avail = self.canvas.winfo_width()
-            if avail <= 1:
-                avail = self.winfo_width() - 24
-            max_w = max(180, avail - 70)
-            if note_font.measure(note) > max_w:
-                out = ''
-                for ch in note:
-                    if note_font.measure(out + ch + '…') > max_w:
-                        break
-                    out += ch
-                note = out + '…'
-            nlbl = tk.Label(col, text=note, bg=CARD, fg=SUB, anchor='w',
-                            font=(FONT, 9), justify='left')
-            nlbl.pack(fill='x', pady=(4, 0))
-            if not self.multi_mode:
-                nlbl.bind('<Button-1>', lambda e, t=todo: self.open_editor(t))
-
-        imgs = todo.get('images', [])
-        if imgs and HAS_PIL:
-            row = tk.Frame(col, bg=CARD)
-            row.pack(fill='x', pady=(6, 0))
-            for name in imgs[:4]:
-                path = os.path.join(IMAGES_DIR, name)
-                try:
-                    im = Image.open(path)
-                    im.thumbnail((56, 56))
-                    photo = ImageTk.PhotoImage(im)
-                    il = tk.Label(row, image=photo, bg=CARD, cursor='hand2')
-                    il.image = photo
-                    self._card_refs.append(photo)
-                    il.pack(side='left', padx=(0, 6))
-                    il.bind('<Button-1>', lambda e, n=name: self._quick_view(n))
-                except Exception:
-                    pass
+    # 卡片绘制已由 _vc_* 虚拟化渲染器接管，旧 widget 版 _render_card 已移除
 
     def _quick_view(self, name):
         win = tk.Toplevel(self)
@@ -3066,11 +3334,14 @@ class TodoApp(tk.Tk):
         if not HAS_TRAY:
             return
         try:
-            icon_path = resource_path('images/logo.png')
+            icon_path = resource_path('logo.ico')
             if os.path.exists(icon_path):
-                image = Image.open(icon_path)
+                image = Image.open(icon_path).convert('RGBA')
             else:
-                image = Image.new('RGBA', (64, 64), (0, 113, 227, 255))
+                png_path = resource_path('logo.png')
+                image = (Image.open(png_path).convert('RGBA')
+                         if os.path.exists(png_path)
+                         else Image.new('RGBA', (64, 64), (0, 113, 227, 255)))
             menu = pystray.Menu(
                 pystray.MenuItem('显示主窗口', self._tray_show, default=True),
                 pystray.MenuItem('退出 MyToDo', self._tray_quit),
