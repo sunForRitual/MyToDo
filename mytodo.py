@@ -15,6 +15,9 @@ import ctypes
 import subprocess
 import zipfile
 import re
+import webbrowser
+import urllib.request
+import urllib.error
 from datetime import datetime, timedelta
 
 import tkinter as tk
@@ -217,6 +220,9 @@ WARN     = '#FF3B30'   # 苹果红
 CHK_LINE = '#D2D2D7'
 CARD_PAGE_SIZE = 40   # 列表每次渲染的卡片数量，避免数据量大时全量重建
 LIST_THUMB = 36       # 列表缩略图边长（与备注同行，不额外撑高卡片）
+APP_VERSION = '2.6.0'  # 当前应用版本（与 GitHub Release 标签对应）
+RELEASE_API = 'https://api.github.com/repos/sunForRitual/MyToDo/releases/latest'
+RELEASE_PAGE = 'https://github.com/sunForRitual/MyToDo/releases/latest'
 
 DEFAULT_PRIORITIES = [
     {'id': 'high',   'label': '高',   'color': '#FF3B30'},
@@ -584,6 +590,11 @@ class RoundedButton(tk.Canvas):
         if inside:
             self.command()
 
+    def _set_text(self, text):
+        """更新按钮文字并重绘（用于状态切换，如「检查更新」→「检查中…」）。"""
+        self._text = text
+        self._draw()
+
     def _draw(self, *_a):
         self.delete('all')
         dy = 1 if self._pressed else 0
@@ -613,6 +624,120 @@ class RoundedButton(tk.Canvas):
                          fill=self._fg, font=self._font)
 
 # ---------------------------------------------------------------- 圆角输入框
+def apply_window_icon(win):
+    """统一窗口标题栏图标：优先根目录 logo.ico，回退 logo.png。"""
+    try:
+        ico = resource_path('logo.ico')
+        if os.path.exists(ico):
+            win.iconbitmap(ico)
+            return True
+        png = resource_path('logo.png')
+        if os.path.exists(png):
+            win.iconphoto(True, tk.PhotoImage(file=png))
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def enable_undo(widget):
+    """为 Entry / Text 启用 Ctrl+Z 撤回、Ctrl+Y / Ctrl+Shift+Z 重做。
+
+    Tk 8.6 的 Text 有内建撤销栈；Entry 没有，这里为 Entry 维护自定义历史。
+    """
+    if isinstance(widget, tk.Text):
+        try:
+            widget.configure(undo=True, maxundo=-1)
+        except Exception:
+            return
+
+        def _undo(_e=None):
+            try:
+                widget.edit_undo()
+            except Exception:
+                pass
+            return 'break'
+
+        def _redo(_e=None):
+            try:
+                widget.edit_redo()
+            except Exception:
+                pass
+            return 'break'
+
+        widget.bind('<Control-z>', _undo)
+        widget.bind('<Control-y>', _redo)
+        widget.bind('<Control-Shift-z>', _redo)
+        widget.bind('<Control-Shift-Z>', _redo)
+        return
+
+    # Entry：自定义撤销栈。只在用户按键触发时记录快照，程序化 set 不入栈。
+    widget._undo_stack = []
+    widget._redo_stack = []
+
+    def _snapshot():
+        widget._undo_stack.append((widget.get(), widget.index('insert')))
+        if len(widget._undo_stack) > 200:
+            del widget._undo_stack[0]
+        widget._redo_stack[:] = []
+
+    def _restore(text, pos):
+        widget.delete(0, 'end')
+        widget.insert(0, text)
+        try:
+            widget.icursor(min(pos, len(text)))
+        except Exception:
+            pass
+
+    def _undo_entry(_e=None):
+        if not widget._undo_stack:
+            return 'break'
+        cur = (widget.get(), widget.index('insert'))
+        text, pos = widget._undo_stack.pop()
+        widget._redo_stack.append(cur)
+        _restore(text, pos)
+        return 'break'
+
+    def _redo_entry(_e=None):
+        if not widget._redo_stack:
+            return 'break'
+        cur = (widget.get(), widget.index('insert'))
+        text, pos = widget._redo_stack.pop()
+        widget._undo_stack.append(cur)
+        _restore(text, pos)
+        return 'break'
+
+    _NAV_KEYS = {'Left', 'Right', 'Up', 'Down', 'Home', 'End', 'Prior', 'Next',
+                 'Control_L', 'Control_R', 'Shift_L', 'Shift_R', 'Alt_L', 'Alt_R',
+                 'Caps_Lock', 'Num_Lock', 'Scroll_Lock', 'Escape', 'Insert'}
+
+    def _on_keypress(e):
+        if e.state & 0x0004:          # Ctrl 组合键：仅在粘贴前留快照
+            if e.keysym.lower() == 'v':
+                _snapshot()
+            return
+        if e.keysym in _NAV_KEYS or e.keysym.startswith('F'):
+            return
+        _snapshot()
+
+    widget._undo_snapshot_cb = _on_keypress
+    widget.bind('<KeyPress>', _on_keypress, add='+')
+    widget.bind('<Control-z>', _undo_entry)
+    widget.bind('<Control-y>', _redo_entry)
+    widget.bind('<Control-Shift-z>', _redo_entry)
+    widget.bind('<Control-Shift-Z>', _redo_entry)
+    widget._undo_cb, widget._redo_cb = _undo_entry, _redo_entry
+
+
+def reset_undo(widget):
+    """程序化改写文本后清空撤销栈，避免撤回操作撤销掉渲染/初始化内容。"""
+    if isinstance(widget, tk.Text):
+        try:
+            widget.edit_reset()
+        except Exception:
+            pass
+
+
 class RoundedEntry(tk.Canvas):
     def __init__(self, master, width=160, height=32, textvariable=None,
                  font=None, radius=10, bg=CARD, transparent=False):
@@ -624,6 +749,7 @@ class RoundedEntry(tk.Canvas):
         self.entry = tk.Entry(self, textvariable=textvariable, relief='flat', bd=0,
                               bg=entry_bg, fg=INK, font=font or (FONT, 11),
                               highlightthickness=0)
+        enable_undo(self.entry)
         self.create_window(12, height / 2, window=self.entry, anchor='w', width=width - 24)
 
 # ---------------------------------------------------------------- 透明下拉框
@@ -1026,6 +1152,7 @@ class DateTimePopup(tk.Toplevel):
     """日期 + 时间组合选择弹窗：左侧日历，右侧时分秒滚轮。"""
     def __init__(self, master, current, anchor_widget, on_pick):
         super().__init__(master)
+        apply_window_icon(self)
         self.on_pick = on_pick
         self.transient(master)
         self.title('选择时间')
@@ -1144,6 +1271,7 @@ class TimePopup(tk.Toplevel):
     """纯时分秒选择弹窗，回调 on_pick('HH:MM:SS')。"""
     def __init__(self, master, current, anchor_widget, on_pick):
         super().__init__(master)
+        apply_window_icon(self)
         self.on_pick = on_pick
         self.transient(master)
         self.title('选择时间')
@@ -1186,6 +1314,7 @@ class MarkdownEditor(tk.Toplevel):
     """备注放大编辑器：左侧源码，右侧实时预览。"""
     def __init__(self, master, text, on_save):
         super().__init__(master)
+        apply_window_icon(self)
         self.on_save = on_save
         self._preview_job = None
         self._closed = False
@@ -1226,7 +1355,9 @@ class MarkdownEditor(tk.Toplevel):
                      anchor='w').pack(fill='x', padx=10, pady=(8, 4))
 
         self.src = tk.Text(left, font=(FONT, 11), bg=CARD, fg=INK, relief='flat', bd=0,
-                           wrap='word', highlightthickness=0, padx=10, pady=6)
+                           wrap='word', highlightthickness=0, padx=10, pady=6,
+                           undo=True, maxundo=-1)
+        enable_undo(self.src)
         self.src.pack(side='left', fill='both', expand=True)
         self.preview = tk.Text(right, font=(FONT, 11), bg=CARD, fg=INK, relief='flat', bd=0,
                                wrap='word', highlightthickness=0, padx=10, pady=6)
@@ -1242,6 +1373,7 @@ class MarkdownEditor(tk.Toplevel):
         self.preview.configure(yscrollcommand=self.preview_vsb.set)
 
         self.src.insert('1.0', text or '')
+        reset_undo(self.src)   # 初始内容不进入撤销栈
         self.src.bind('<KeyRelease>', self._on_change)
         self.src.bind('<MouseWheel>', self._src_wheel)
         self.preview.bind('<MouseWheel>', self._preview_wheel)
@@ -1329,6 +1461,7 @@ def _note_expand_icon(size=20):
 class TodoEditor(tk.Toplevel):
     def __init__(self, master, app, todo, is_new=False):
         super().__init__(master)
+        apply_window_icon(self)
         self.app = app
         self._editor_key = todo.get('id') or id(todo)
         self.todo = todo
@@ -1456,6 +1589,7 @@ class TodoEditor(tk.Toplevel):
         self.add_tag_btn.pack(side='left', padx=(10, 0))
         row += 1
         self.tag_frame = tk.Frame(form, bg=BG)
+        self._tag_row = row
         self.tag_frame.grid(row=row, column=0, sticky='w', padx=18, pady=(0, 8))
         self._refresh_tag_btns()
         row += 1
@@ -1470,11 +1604,14 @@ class TodoEditor(tk.Toplevel):
         self._note_md = todo.get('note', '')
         self._note_editing = False
         self.note = tk.Text(note_wrap, height=4, width=36, font=(FONT, 11), relief='flat', bd=0,
-                            bg=CARD, fg=INK, wrap='word', highlightthickness=0)
+                            bg=CARD, fg=INK, wrap='word', highlightthickness=0,
+                            undo=True, maxundo=-1)
+        enable_undo(self.note)
         self.note.pack(side='left', fill='both', expand=True, padx=(8, 0), pady=8)
         self.note_vsb = ttk.Scrollbar(note_wrap, orient='vertical', command=self.note.yview,
                                       style='Light.Vertical.TScrollbar')
         render_markdown(self.note, self._note_md)
+        reset_undo(self.note)
 
         # 右上角放大按钮：鼠标聚焦/悬停备注框时显示，点击打开 Markdown 大窗口
         icon = _note_expand_icon()
@@ -1610,6 +1747,7 @@ class TodoEditor(tk.Toplevel):
         self.note.configure(state='normal')
         self.note.delete('1.0', 'end')
         self.note.insert('1.0', self._note_md)
+        reset_undo(self.note)
         self._note_sync()
 
     def _end_note_edit(self):
@@ -1618,6 +1756,7 @@ class TodoEditor(tk.Toplevel):
             return
         self._note_md = self.note.get('1.0', 'end').strip()
         render_markdown(self.note, self._note_md)
+        reset_undo(self.note)
         self._note_editing = False
         self._note_sync()
 
@@ -1677,6 +1816,7 @@ class TodoEditor(tk.Toplevel):
             self.note.insert('1.0', text)
         else:
             render_markdown(self.note, text)
+        reset_undo(self.note)
         self._note_sync()
 
     def _paint_form_bg(self, e=None):
@@ -1718,6 +1858,13 @@ class TodoEditor(tk.Toplevel):
         all_tags = self.app.data.get('tags', [])
         chosen = [tag_by_id(all_tags, tid) for tid in self.tags]
         chosen = [t for t in chosen if t]
+
+        # 没有选中标签时收起占位行，下方备注等内容自动上浮；有标签时恢复
+        if not chosen:
+            self.tag_frame.grid_remove()
+        else:
+            self.tag_frame.grid(row=self._tag_row, column=0, sticky='w',
+                                padx=18, pady=(0, 8))
 
         for t in chosen:
             tid, label, color = t['id'], t['label'], t.get('color', ACCENT)
@@ -1995,6 +2142,7 @@ class TodoEditor(tk.Toplevel):
     def show_image(self, name):
         path = os.path.join(IMAGES_DIR, name)
         win = tk.Toplevel(self)
+        apply_window_icon(win)
         win.title('查看图片')
         win.configure(bg=BG)
         try:
@@ -2156,6 +2304,7 @@ def open_item_dialog(master, app, kind, existing=None, on_commit=None):
     on_commit(item, is_new) 可选；不传时默认保存数据并刷新主界面。
     """
     dlg = tk.Toplevel(master)
+    apply_window_icon(dlg)
     dlg.transient(master)
     dlg.configure(bg=BG)
     dlg.resizable(False, False)
@@ -2222,6 +2371,7 @@ def open_item_dialog(master, app, kind, existing=None, on_commit=None):
 class SettingsDialog(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app)
+        apply_window_icon(self)
         self.app = app
         self.title('设置')
         self.configure(bg=BG)
@@ -2326,6 +2476,43 @@ class SettingsDialog(tk.Toplevel):
 
         tk.Label(inner, text='数据包含待办记录与上传的图片；默认存放在程序同级目录。',
                  bg=BG, fg=SUB, font=(FONT, 9), wraplength=360, justify='left').pack(anchor='w', pady=(18, 0))
+
+        # ---- 版本与更新（仿设置列表：左标题 / 右状态 / 箭头，整体居中）----
+        tk.Label(inner, text='版本与更新', bg=BG, fg=SUB,
+                 font=(FONT, 10)).pack(pady=(20, 4))
+        _ver_row_h = 48
+        ver_card = tk.Frame(inner, bg=CARD, highlightthickness=1,
+                            highlightbackground=LINE, width=360,
+                            height=_ver_row_h * 4 + 3 + 2)
+        ver_card.pack()
+        ver_card.pack_propagate(False)
+
+        def _ver_row(title, value='', command=None, arrow=False, last=False):
+            row = tk.Frame(ver_card, bg=CARD, height=_ver_row_h)
+            row.pack(fill='x')
+            row.pack_propagate(False)
+            tk.Label(row, text=title, bg=CARD, fg=INK,
+                     font=(FONT, 11)).pack(side='left', padx=(14, 0))
+            val = tk.Label(row, text=value, bg=CARD, fg=SUB,
+                           font=(FONT, 10))
+            val.pack(side='right', padx=(0, 6 if arrow else 14))
+            if arrow:
+                tk.Label(row, text='›', bg=CARD, fg=SUB,
+                         font=(FONT_TITLE, 14)).pack(side='right')
+            if command:
+                for w in [row] + list(row.winfo_children()):
+                    w.bind('<Button-1>', lambda e, cmd=command: cmd())
+            if not last:
+                tk.Frame(ver_card, bg=LINE, height=1).pack(fill='x')
+            return val
+
+        _ver_row('当前版本', 'V ' + APP_VERSION)
+        self.update_status = _ver_row('版本更新', '检查更新',
+                                      command=self._check_update, arrow=True)
+        _ver_row('功能介绍', command=lambda: webbrowser.open(
+            'https://github.com/sunForRitual/MyToDo#readme'), arrow=True)
+        _ver_row('官网', command=lambda: webbrowser.open(
+            'https://github.com/sunForRitual/MyToDo'), arrow=True, last=True)
 
         self._refresh_managers()
         self._refresh_path()
@@ -2524,6 +2711,64 @@ class SettingsDialog(tk.Toplevel):
         except Exception as e:
             messagebox.showerror('备份失败', str(e), parent=self)
 
+    # ---------- 版本更新 ----------
+    def _check_update(self):
+        """后台检查 GitHub 最新 Release，避免阻塞 UI。"""
+        if getattr(self, '_update_checking', False):
+            return
+        self._update_checking = True
+        self.update_status.config(text='检查中…', fg=SUB)
+        self.update_idletasks()
+
+        import threading
+        def worker():
+            result = None
+            try:
+                req = urllib.request.Request(
+                    RELEASE_API, headers={'User-Agent': 'MyToDo/' + APP_VERSION,
+                                          'Accept': 'application/vnd.github+json'})
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    data = json.loads(resp.read().decode('utf-8'))
+                result = ('ok', str(data.get('tag_name', '')).lstrip('v'),
+                          str(data.get('html_url') or RELEASE_PAGE),
+                          str(data.get('body') or '')[:400])
+            except Exception as e:
+                result = ('error', str(e))
+            self.after(0, lambda: self._on_update_result(result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_result(self, result):
+        self._update_checking = False
+        if not result or result[0] == 'error':
+            self.update_status.config(text='检查失败，请重试', fg=WARN)
+            return
+
+        _, latest, url, notes = result
+        def _is_newer(a, b):
+            def parts(s):
+                return [int(x) for x in re.findall(r'\d+', s)[:3]]
+            pa, pb = parts(a), parts(b)
+            for i in range(3):
+                va = pa[i] if i < len(pa) else 0
+                vb = pb[i] if i < len(pb) else 0
+                if va != vb:
+                    return va > vb
+            return False
+
+        if not latest:
+            self.update_status.config(text='未获取到版本', fg=SUB)
+        elif _is_newer(latest, APP_VERSION):
+            self.update_status.config(text=f'有新版本 v{latest}', fg=ACCENT)
+            msg = f'发现新版本 v{latest}（当前 v{APP_VERSION}）。\n\n'
+            if notes:
+                msg += '更新说明：\n' + notes + '\n\n'
+            msg += '是否现在前往下载页面？'
+            if messagebox.askyesno('发现新版本', msg, parent=self):
+                webbrowser.open(url)
+        else:
+            self.update_status.config(text='已是最新版本', fg=ACCENT)
+
 
 # ---------------------------------------------------------------- 主窗口
 class TodoApp(tk.Tk):
@@ -2557,17 +2802,7 @@ class TodoApp(tk.Tk):
                 ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('MyToDo.App')
             except Exception:
                 pass
-        try:
-            # 优先使用项目根目录 logo.ico（同时作为打包后的 exe 图标）
-            ico = resource_path('logo.ico')
-            if os.path.exists(ico):
-                self.iconbitmap(ico)
-            else:
-                png = resource_path('logo.png')
-                if os.path.exists(png):
-                    self.iconphoto(True, tk.PhotoImage(file=png))
-        except Exception:
-            pass
+        apply_window_icon(self)
 
         self._bg_img = None
         self._bg_paint_job = None
@@ -3225,6 +3460,7 @@ class TodoApp(tk.Tk):
 
     def _quick_view(self, name):
         win = tk.Toplevel(self)
+        apply_window_icon(win)
         win.title('查看图片')
         win.configure(bg=BG)
         try:
