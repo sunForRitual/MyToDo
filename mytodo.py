@@ -220,7 +220,7 @@ WARN     = '#FF3B30'   # 苹果红
 CHK_LINE = '#D2D2D7'
 CARD_PAGE_SIZE = 40   # 列表每次渲染的卡片数量，避免数据量大时全量重建
 LIST_THUMB = 36       # 列表缩略图边长（与备注同行，不额外撑高卡片）
-APP_VERSION = '2.6.0'  # 当前应用版本（与 GitHub Release 标签对应）
+APP_VERSION = '2.7.0'  # 当前应用版本（与 GitHub Release 标签对应）
 RELEASE_API = 'https://api.github.com/repos/sunForRitual/MyToDo/releases/latest'
 RELEASE_PAGE = 'https://github.com/sunForRitual/MyToDo/releases/latest'
 
@@ -236,6 +236,18 @@ _OLD_DUE_KEYS = ('none', 'today', 'tomorrow', 'in3', 'in7')
 DUE_RULE_LABELS = ('N 日后', '本月月末', '不设置')
 DUE_RULE_KEYS = {'N 日后': 'days', '本月月末': 'month_end', '不设置': 'none'}
 DEFAULT_DUE_RULE = {'rule': 'days', 'days': 1, 'time': '23:59:59'}
+
+# 默认临期提醒阈值（分钟）：设置页可改，未勾选自定义提醒的待办始终用这个值
+DEFAULT_REMIND_MIN = 30
+
+
+def normalize_remind_minutes(value):
+    """校验提醒分钟数，非法回退默认值；范围 1 ~ 10080（7 天）。"""
+    try:
+        n = int(value)
+    except (ValueError, TypeError):
+        return DEFAULT_REMIND_MIN
+    return n if 1 <= n <= 10080 else DEFAULT_REMIND_MIN
 
 
 def parse_time(s):
@@ -1013,6 +1025,7 @@ def default_data():
     return {'todos': [], 'sort': {'field': 'due', 'desc': False}, 'filter': 'all',
             'priorities': copy.deepcopy(DEFAULT_PRIORITIES), 'tags': [],
             'default_due': copy.deepcopy(DEFAULT_DUE_RULE),
+            'remind_minutes': DEFAULT_REMIND_MIN,
             'reminded': {}, 'window_geom': {}}
 
 def _backup_corrupt_data():
@@ -1039,6 +1052,8 @@ def load_data():
                 d['default_due'] = normalize_default_due(d.get('default_due'))
                 if not isinstance(d['default_due'], dict):
                     d['default_due'] = copy.deepcopy(DEFAULT_DUE_RULE)
+                # 旧数据没有该字段时回退默认提醒分钟数
+                d['remind_minutes'] = normalize_remind_minutes(d.get('remind_minutes'))
                 return d
         except Exception:
             _backup_corrupt_data()
@@ -1564,6 +1579,22 @@ class TodoEditor(tk.Toplevel):
                       font=(FONT, 12)).pack(side='left', padx=(8, 0))
         row += 1
 
+        # 提醒方式单选：默认提醒（30 分钟） / 自定义（设置页的分钟数）
+        remind_min = normalize_remind_minutes(self.app.data.get('remind_minutes'))
+        tk.Label(form, text='截止提醒', bg=BG, fg=SUB, font=(FONT, 10)).grid(
+            row=row, column=0, sticky='w', padx=18, pady=(4, 4))
+        row += 1
+        rf = tk.Frame(form, bg=BG)
+        rf.grid(row=row, column=0, sticky='w', padx=18, pady=(0, 8))
+        self.custom_remind_var = tk.IntVar(value=1 if todo.get('custom_remind') else 0)
+        tk.Radiobutton(rf, text=f'默认（截止前 {DEFAULT_REMIND_MIN} 分钟）', variable=self.custom_remind_var,
+                       value=0, bg=BG, fg=INK, selectcolor=CARD, activebackground=BG,
+                       highlightthickness=0, font=(FONT, 10)).pack(side='left')
+        tk.Radiobutton(rf, text=f'自定义（截止前 {remind_min} 分钟）', variable=self.custom_remind_var,
+                       value=1, bg=BG, fg=INK, selectcolor=CARD, activebackground=BG,
+                       highlightthickness=0, font=(FONT, 10)).pack(side='left', padx=(14, 0))
+        row += 1
+
         # 优先级
         tk.Label(form, text='优先级', bg=BG, fg=SUB, font=(FONT, 10)).grid(
             row=row, column=0, sticky='w', padx=18, pady=(4, 4))
@@ -1902,7 +1933,10 @@ class TodoEditor(tk.Toplevel):
         menu.add_separator()
         menu.add_command(label='＋ 新建标签', command=self._create_new_tag)
         self.update_idletasks()
-        menu.tk_popup(self.tag_frame.winfo_rootx(), self.tag_frame.winfo_rooty() + 34)
+        # 不要用 tag_frame 定位：无选中标签时它被 grid_remove 隐藏，rootx/y 会是 0，
+        # 菜单会弹到屏幕左上角。用始终可见的「添加标签」按钮定位。
+        anchor = self.add_tag_btn
+        menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height() + 4)
 
     def _add_tag(self, tid):
         if tid not in self.tags:
@@ -2191,6 +2225,7 @@ class TodoEditor(tk.Toplevel):
         self.todo['note'] = self._note_md.strip()
         self.todo['start'] = start
         self.todo['due'] = due
+        self.todo['custom_remind'] = bool(self.custom_remind_var.get())
         self.todo['priority'] = self.prio_var.get()
         self.todo['tags'] = list(self.tags)
         self.todo['images'] = self.images
@@ -2238,6 +2273,7 @@ class TodoEditor(tk.Toplevel):
             'note': note,
             'start': self.start_var.get().strip(),
             'due': self.due_var.get().strip(),
+            'custom_remind': bool(self.custom_remind_var.get()),
             'priority': self.prio_var.get(),
             'tags': list(self.tags),
             'images': list(self.images),
@@ -2431,6 +2467,23 @@ class SettingsDialog(tk.Toplevel):
         tk.Label(inner, text='新建待办按此规则自动填入截止时间；选「不设置」则留空。',
                  bg=BG, fg=SUB, font=(FONT, 9)).pack(anchor='w', pady=(4, 0))
 
+        # ---- 弹窗提醒（截止时间前 N 分钟）----
+        tk.Label(inner, text='弹窗提醒', bg=BG, fg=SUB,
+                 font=(FONT, 10)).pack(anchor='w', pady=(16, 4))
+        remind_row = tk.Frame(inner, bg=BG)
+        remind_row.pack(anchor='w')
+        self.remind_var = tk.StringVar(
+            value=str(normalize_remind_minutes(self.app.data.get('remind_minutes'))))
+        self.remind_box = RoundedEntry(remind_row, width=72, height=32,
+                                       textvariable=self.remind_var, font=(FONT, 11))
+        self.remind_box.pack(side='left')
+        tk.Label(remind_row, text='分钟前弹窗提醒', bg=BG, fg=SUB,
+                 font=(FONT, 10)).pack(side='left', padx=(8, 0))
+        tk.Label(inner, text='此时间供编辑卡勾选「使用自定义提醒」的待办使用；未勾选的按默认 '
+                 + str(DEFAULT_REMIND_MIN) + ' 分钟提醒。',
+                 bg=BG, fg=SUB, font=(FONT, 9), wraplength=360,
+                 justify='left').pack(anchor='w', pady=(4, 0))
+
         # ---- 优先级管理 ----
         tk.Label(inner, text='优先级', bg=BG, fg=SUB,
                  font=(FONT, 10)).pack(anchor='w', pady=(16, 4))
@@ -2520,6 +2573,8 @@ class SettingsDialog(tk.Toplevel):
         self.days_box.entry.bind('<Return>', self._commit_default_due)
         self.time_box.entry.bind('<FocusOut>', self._commit_default_due)
         self.time_box.entry.bind('<Return>', self._commit_default_due)
+        self.remind_box.entry.bind('<FocusOut>', self._commit_remind_minutes)
+        self.remind_box.entry.bind('<Return>', self._commit_remind_minutes)
         self.protocol('WM_DELETE_WINDOW', self._on_close)
         self._sync_due_rule_ui()
 
@@ -2575,8 +2630,22 @@ class SettingsDialog(tk.Toplevel):
             self.app.save_and_refresh()
         return True
 
+    def _commit_remind_minutes(self, _e=None):
+        raw = self.remind_var.get().strip()
+        if not raw.isdigit() or not (1 <= int(raw) <= 10080):
+            messagebox.showwarning('提醒时间有误', '请输入 1 ~ 10080 之间的整数分钟。', parent=self)
+            self.remind_var.set(str(normalize_remind_minutes(
+                self.app.data.get('remind_minutes'))))
+            return False
+        value = int(raw)
+        self.remind_var.set(str(value))
+        if self.app.data.get('remind_minutes') != value:
+            self.app.data['remind_minutes'] = value
+            self.app.save_and_refresh()
+        return True
+
     def _on_close(self):
-        if self._commit_default_due():
+        if self._commit_default_due() and self._commit_remind_minutes():
             remember_geom(self, self.app.data, 'settings')
             self.destroy()
 
@@ -3527,7 +3596,13 @@ class TodoApp(tk.Tk):
         messagebox.showinfo('待办提醒', '\n'.join(lines), parent=self)
 
     # ---- 临期定时提醒 ----
-    DUE_SOON_MIN = 30  # 临期阈值（分钟）
+    DUE_SOON_MIN = DEFAULT_REMIND_MIN  # 默认临期阈值（分钟）
+
+    def _reminder_minutes_for(self, todo):
+        """每条待办的实际提醒阈值：勾选自定义用设置值，否则用默认值。"""
+        if todo.get('custom_remind'):
+            return normalize_remind_minutes(self.data.get('remind_minutes'))
+        return self.DUE_SOON_MIN
 
     def _reminder_tick(self):
         now = datetime.now()
@@ -3544,11 +3619,12 @@ class TodoApp(tk.Tk):
             # 同一截止时间只提醒一次；截止时间变化后可再次提醒，且重启后状态保留
             if reminded.get(key) == due_str:
                 continue
+            minutes = self._reminder_minutes_for(t)
             if dt < now:
                 overdue.append(t)
                 reminded[key] = due_str
-            elif (dt - now) <= timedelta(minutes=self.DUE_SOON_MIN):
-                soon.append(t)
+            elif (dt - now) <= timedelta(minutes=minutes):
+                soon.append((t, minutes))
                 reminded[key] = due_str
         if soon or overdue:
             save_data(self.data)
@@ -3556,9 +3632,13 @@ class TodoApp(tk.Tk):
             lines = []
             if overdue:
                 lines.append('已逾期：' + '、'.join(x.get('title', '(无标题)') for x in overdue[:5]))
-            if soon:
-                lines.append(f'{self.DUE_SOON_MIN} 分钟内到期：' +
-                             '、'.join(x.get('title', '(无标题)') for x in soon[:5]))
+            # 按提醒阈值分组，避免把自定义与默认待办混在同一句文案里
+            by_min = {}
+            for t, minutes in soon:
+                by_min.setdefault(minutes, []).append(t)
+            for minutes in sorted(by_min):
+                names = '、'.join(x.get('title', '(无标题)') for x in by_min[minutes][:5])
+                lines.append(f'{minutes} 分钟内到期：{names}')
             try:
                 messagebox.showwarning('待办提醒', '\n'.join(lines), parent=self)
             except Exception:
