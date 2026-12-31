@@ -1,4 +1,4 @@
-# 构建产物
+# 构建产物（中间产物放 build/ 下，发布产物放 dist/ 下；兼容旧的根目录 *_vXX）
 build/
 build_v*/
 dist/

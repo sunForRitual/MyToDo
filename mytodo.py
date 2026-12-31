@@ -4,6 +4,7 @@ MyToDo —— 轻量待办（Win11 Fluent 风格）
 单文件 tkinter 应用：代办列表 + 编辑卡，支持按开始/截止时间排序、插入图片、记录实际完成时间。
 """
 import json
+import filecmp
 import os
 import sys
 import uuid
@@ -116,25 +117,31 @@ def attachment_path(item):
 def copy_attachment(src, kind):
     """把附件复制进数据目录，返回可持久化的相对路径。"""
     os.makedirs(ATTACH_DIR, exist_ok=True)
-    base = os.path.basename(os.path.normpath(src.rstrip('\\/')))
-    stem, ext = os.path.splitext(base)
-    suffix = '_' + uuid.uuid4().hex[:8]
-    name = (stem + suffix + ext) if kind == 'file' else (base + suffix)
+    name = os.path.basename(os.path.normpath(src.rstrip('\\/')))
+    if not name:
+        raise ValueError('附件名称无效')
     dst = os.path.join(ATTACH_DIR, name)
+    if os.path.exists(dst):
+        # 重复关联同一文件直接复用；不同来源的重名文件不能覆盖已有附件。
+        if (kind == 'file' and os.path.isfile(dst) and
+                filecmp.cmp(src, dst, shallow=False)):
+            return os.path.join('attachments', name)
+        label = '文件' if kind == 'file' else '文件夹'
+        raise FileExistsError(f'attachments 中已存在同名{label}「{name}」，请先移除原附件或更改源名称后再关联。')
     if kind == 'file':
         shutil.copy2(src, dst)
     else:
         shutil.copytree(src, dst)
     return os.path.join('attachments', name)
 
-def read_geom(data, key, screen_w=None, screen_h=None):
+def read_geom(data, key, screen_w=None, screen_h=None, min_w=300, min_h=240):
     """读取已保存的窗口几何，非法或超出屏幕的值返回 None。"""
     v = (data.get('window_geom') or {}).get(key)
     m = re.fullmatch(r'(\d+)x(\d+)\+(-?\d+)\+(-?\d+)', v or '') if isinstance(v, str) else None
     if not m:
         return None
     w, h, x, y = (int(g) for g in m.groups())
-    if w < 300 or h < 240:
+    if w < min_w or h < min_h:
         return None
     if screen_w and (x < -20 or x > screen_w - 100 or y < -20 or y > screen_h - 60):
         return None
@@ -220,7 +227,7 @@ WARN     = '#FF3B30'   # 苹果红
 CHK_LINE = '#D2D2D7'
 CARD_PAGE_SIZE = 40   # 列表每次渲染的卡片数量，避免数据量大时全量重建
 LIST_THUMB = 36       # 列表缩略图边长（与备注同行，不额外撑高卡片）
-APP_VERSION = '2.7.0'  # 当前应用版本（与 GitHub Release 标签对应）
+APP_VERSION = '2.8.0'  # 当前应用版本（与 GitHub Release 标签对应）
 RELEASE_API = 'https://api.github.com/repos/sunForRitual/MyToDo/releases/latest'
 RELEASE_PAGE = 'https://github.com/sunForRitual/MyToDo/releases/latest'
 
@@ -543,7 +550,8 @@ class RoundedButton(tk.Canvas):
     }
 
     def __init__(self, master, text, command, width=96, height=34, radius=10,
-                 bg=CARD, fg=INK, hover=None, font=None, bold=False, transparent=False):
+                 bg=CARD, fg=INK, hover=None, font=None, bold=False, transparent=False,
+                 icon=None, icon_size=16):
         super().__init__(master, width=width, height=height, bg=master['bg'],
                          highlightthickness=0, relief='flat')
         self.command = command
@@ -559,6 +567,7 @@ class RoundedButton(tk.Canvas):
         self._font = font or (FONT, 10, 'bold' if bold else 'normal')
         self._text = text
         self._photo = None
+        self._icon = self._load_icon(icon, icon_size)
         self._draw()
         self.bind('<ButtonPress-1>', self._press)
         self.bind('<ButtonRelease-1>', self._release)
@@ -607,6 +616,37 @@ class RoundedButton(tk.Canvas):
         self._text = text
         self._draw()
 
+    def _load_icon(self, path, size):
+        """加载按钮图标并等比缩放；缺失或解码失败时返回 None，按钮退回纯文字。"""
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            if HAS_PIL:
+                with Image.open(path) as im:
+                    im.thumbnail((size, size), Image.LANCZOS)
+                    return ImageTk.PhotoImage(im)
+            return tk.PhotoImage(file=path)
+        except Exception:
+            return None
+
+    def _draw_content(self, dy):
+        """绘制文字（含可选图标）：整体水平居中，图标与文字间距 5px。"""
+        if not self._icon:
+            self.create_text(self._bw / 2, self._bh / 2 + dy, text=self._text,
+                             fill=self._fg, font=self._font)
+            return
+        try:
+            text_w = cached_font(self._font).measure(self._text)
+        except Exception:
+            text_w = 0
+        iw, ih = self._icon.width(), self._icon.height()
+        total = iw + 5 + text_w
+        x0 = (self._bw - total) / 2
+        y0 = (self._bh - ih) / 2 + dy
+        self.create_image(x0, y0, image=self._icon, anchor='nw')
+        self.create_text(x0 + iw + 5 + text_w / 2, self._bh / 2 + dy,
+                         text=self._text, fill=self._fg, font=self._font)
+
     def _draw(self, *_a):
         self.delete('all')
         dy = 1 if self._pressed else 0
@@ -617,8 +657,7 @@ class RoundedButton(tk.Canvas):
                 fill = self._normal
             draw_rrect(self, 1, 1 + dy, self._bw - 2, self._bh - 2, self._radius,
                        fill=fill, outline=None, width=1)
-            self.create_text(self._bw / 2, self._bh / 2 + dy, text=self._text,
-                             fill=self._fg, font=self._font)
+            self._draw_content(dy)
             return
         state = 'press' if self._pressed else ('hover' if self._hover_active else 'normal')
         kind = self._kind()
@@ -632,8 +671,7 @@ class RoundedButton(tk.Canvas):
             else:
                 draw_rrect(self, 1, 1 + dy, self._bw - 2, self._bh - 2, self._radius,
                            fill=bottom, outline=outline, width=1)
-        self.create_text(self._bw / 2, self._bh / 2 + dy, text=self._text,
-                         fill=self._fg, font=self._font)
+        self._draw_content(dy)
 
 # ---------------------------------------------------------------- 圆角输入框
 def apply_window_icon(win):
@@ -650,6 +688,43 @@ def apply_window_icon(win):
     except Exception:
         pass
     return False
+
+
+def show_image_window(parent, data, name):
+    """打开图片预览窗，所有缩略图入口共享位置与尺寸记忆。"""
+    path = os.path.join(IMAGES_DIR, os.path.basename(str(name)))
+    win = tk.Toplevel(parent)
+    apply_window_icon(win)
+    win.title('查看图片')
+    win.configure(bg=BG)
+    try:
+        if HAS_PIL:
+            with Image.open(path) as im:
+                im.thumbnail((760, 720))
+                photo = ImageTk.PhotoImage(im)
+        else:
+            photo = tk.PhotoImage(file=path)
+        lbl = tk.Label(win, image=photo, bg=BG)
+        lbl.image = photo
+        lbl.pack(padx=12, pady=12)
+    except Exception as e:
+        tk.Label(win, text=f'无法打开图片：{e}', bg=BG, fg=INK).pack(padx=20, pady=20)
+    win.update_idletasks()
+    saved = read_geom(data, 'image_preview', win.winfo_screenwidth(),
+                      win.winfo_screenheight(), min_w=80, min_h=60)
+    if saved:
+        win.geometry(saved)
+    else:
+        x = max(0, parent.winfo_rootx() + (parent.winfo_width() - win.winfo_width()) // 2)
+        y = max(0, parent.winfo_rooty() + (parent.winfo_height() - win.winfo_height()) // 2)
+        win.geometry(f'+{x}+{y}')
+
+    def close():
+        remember_geom(win, data, 'image_preview')
+        win.destroy()
+
+    win.protocol('WM_DELETE_WINDOW', close)
+    return win
 
 
 def enable_undo(widget):
@@ -2174,25 +2249,7 @@ class TodoEditor(tk.Toplevel):
         self.refresh_thumbs()
 
     def show_image(self, name):
-        path = os.path.join(IMAGES_DIR, name)
-        win = tk.Toplevel(self)
-        apply_window_icon(win)
-        win.title('查看图片')
-        win.configure(bg=BG)
-        try:
-            if HAS_PIL:
-                im = Image.open(path)
-                im.thumbnail((760, 720))
-                photo = ImageTk.PhotoImage(im)
-                lbl = tk.Label(win, image=photo, bg=BG)
-                lbl.image = photo
-            else:
-                photo = tk.PhotoImage(file=path)
-                lbl = tk.Label(win, image=photo, bg=BG)
-                lbl.image = photo
-            lbl.pack(padx=12, pady=12)
-        except Exception as e:
-            tk.Label(win, text=f'无法打开图片：{e}', bg=BG, fg=INK).pack(padx=20, pady=20)
+        show_image_window(self, self.app.data, name)
 
     # -- 保存 / 删除 --
     def save(self):
@@ -2952,8 +3009,9 @@ class TodoApp(tk.Tk):
         bar2 = tk.Frame(self, bg='#ECECF1')
         bar2.pack(fill='x', padx=18, pady=(0, 6))
 
-        self.settings_btn = RoundedButton(bar2, '⚙ 设置', self._open_settings, width=84, height=30,
-                                          radius=8, bg=CARD, fg=INK, font=(FONT, 10))
+        self.settings_btn = RoundedButton(bar2, '设置', self._open_settings, width=84, height=30,
+                                          radius=8, bg=CARD, fg=INK, font=(FONT, 10),
+                                          icon=resource_path('设置.png'), icon_size=16)
         self.settings_btn.pack(side='right', padx=(0, 10))
         self.manage_btn = RoundedButton(bar2, '管理', self._toggle_multi, width=70, height=30,
                                        radius=8, bg=CARD, fg=INK, font=(FONT, 10))
@@ -3528,19 +3586,7 @@ class TodoApp(tk.Tk):
     # 卡片绘制已由 _vc_* 虚拟化渲染器接管，旧 widget 版 _render_card 已移除
 
     def _quick_view(self, name):
-        win = tk.Toplevel(self)
-        apply_window_icon(win)
-        win.title('查看图片')
-        win.configure(bg=BG)
-        try:
-            im = Image.open(os.path.join(IMAGES_DIR, name))
-            im.thumbnail((760, 720))
-            photo = ImageTk.PhotoImage(im)
-            lbl = tk.Label(win, image=photo, bg=BG)
-            lbl.image = photo
-            lbl.pack(padx=12, pady=12)
-        except Exception as e:
-            tk.Label(win, text=f'无法打开图片：{e}', bg=BG, fg=INK).pack(padx=20, pady=20)
+        show_image_window(self, self.data, name)
 
     def _toggle_done(self, todo, value):
         todo['done'] = value
